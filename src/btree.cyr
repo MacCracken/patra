@@ -32,6 +32,30 @@ enum SchIdx {
     SCH_IDX_ROOT = 4088;
 }
 
+# Named (secondary) indexes, 1.17.0 — `CREATE INDEX name ON t (col)`. The
+# unnamed `CREATE INDEX ON t (col)` keeps its meaning: it sets the table's one
+# primary index (SCH_IDX_COL / SCH_IDX_ROOT above), which a second unnamed
+# CREATE INDEX replaces and INSERT OR IGNORE probes. A named index is added
+# beside it, up to SCH_XIDX_MAX per table, and every write maintains it.
+# Entries live in a part of the schema page nothing else uses (the column
+# entries end at SCH_START + MAX_COLS * SCH_ENTRY_SZ = 1288); a schema page
+# from before 1.17.0 is zero there, so it reads as no named index. An entry
+# whose root is 0 is a named index that a failed ALTER could not rebuild: it is
+# kept, unused, and CREATE INDEX of the same name builds it again. A file that
+# has a named index carries header version PATRA_VER_XIDX, so a patra from
+# before 1.17.0 — which would not maintain it — refuses the file instead of
+# silently leaving the index behind its rows.
+enum SchXidx {
+    SCH_XIDX_N = 3592;
+    SCH_XIDX = 3600;
+    SCH_XIDX_NAME = 0;
+    SCH_XIDX_NAME_MAX = 32;
+    SCH_XIDX_COL = 32;
+    SCH_XIDX_ROOT = 40;
+    SCH_XIDX_SZ = 48;
+    SCH_XIDX_MAX = 7;
+}
+
 # Row reference encoding: page * 65536 + slot
 fn _bt_mkref(pg, slot): i64 { return pg * 65536 + slot; }
 fn _bt_ref_pg(ref): i64 { return ref / 65536; }
@@ -367,7 +391,16 @@ fn _bt_push_up(fd, hdr, root, left_pg, sep, right_pg, sx): i64 {
         store64(nb + BT_KEYS, sep);
         store64(nb + BT_VALS, left_pg);
         store64(nb + BT_VALS + 8, right_pg);
-        page_write(fd, nr, nb);
+        # 1.17.0: checked, as is every write below. A write that failed was
+        # reported as an index that took its key (btree.cyr's writes discarded
+        # all ten results); _bt_err makes the caller fail the statement, and
+        # inside a transaction COMMIT rolls it back. Outside one a split that
+        # fails part-way has no undo, but the caller is no longer told it worked.
+        if (page_write(fd, nr, nb) != PATRA_OK) {
+            page_free(fd, hdr, nr);
+            _bt_err_set(1);
+            return root;
+        }
         return nr;
     }
 
@@ -397,7 +430,7 @@ fn _bt_push_up(fd, hdr, root, left_pg, sep, right_pg, sx): i64 {
 
     if (nk < BT_MAX_KEYS) {
         _bt_int_ins(pb, cpos, sep, right_pg);
-        page_write(fd, par_pg, pb);
+        if (page_write(fd, par_pg, pb) != PATRA_OK) { _bt_err_set(1); }
         return root;
     }
 
@@ -442,17 +475,13 @@ fn _bt_push_up(fd, hdr, root, left_pg, sep, right_pg, sx): i64 {
     var rpg = _bt_take(fd, hdr, sx);
     if (rpg == 0) { _bt_err_set(1); return root; }
 
-    # Left stays in par_pg
-    store64(pb + BT_NKEYS, mid);
-    for (var i = 0; i < mid; i = i + 1) {
-        store64(pb + BT_KEYS + i * 8, load64(tk + i * 8));
-    }
-    for (var i = 0; i <= mid; i = i + 1) {
-        store64(pb + BT_VALS + i * 8, load64(tc + i * 8));
-    }
-    page_write(fd, par_pg, pb);
-
-    # Right in new page
+    # 1.17.0: the right half is written FIRST, to its own page, and the parent
+    # truncated after — so a failed write leaves the parent whole, as it was,
+    # and only an unreferenced page to give back. In the old order a failed
+    # second write left the parent cut to 31 keys and children 32..64 named by
+    # nothing.
+    # Right in new page. Both halves are rebuilt from `tk` / `tc`, so the
+    # one reserved buffer serves both writes.
     var rnk = 64 - mid - 1;
     memset(pb, 0, PAGE_SIZE);
     store64(pb + BT_TYPE, PAGE_BTREE);
@@ -464,7 +493,29 @@ fn _bt_push_up(fd, hdr, root, left_pg, sep, right_pg, sx): i64 {
     for (var i = 0; i <= rnk; i = i + 1) {
         store64(pb + BT_VALS + i * 8, load64(tc + (mid + 1 + i) * 8));
     }
-    page_write(fd, rpg, pb);
+    if (page_write(fd, rpg, pb) != PATRA_OK) {
+        page_free(fd, hdr, rpg);
+        _bt_err_set(1);
+        return root;
+    }
+
+    # Left stays in par_pg, laid over the right half in the same buffer (its
+    # header words are already an internal node's). Past the left half's 31
+    # keys and 32 children the page keeps one key and one child of the right
+    # half — beyond BT_NKEYS, where nothing reads, as the old order left the
+    # parent's own stale entries there.
+    store64(pb + BT_NKEYS, mid);
+    for (var i = 0; i < mid; i = i + 1) {
+        store64(pb + BT_KEYS + i * 8, load64(tk + i * 8));
+    }
+    for (var i = 0; i <= mid; i = i + 1) {
+        store64(pb + BT_VALS + i * 8, load64(tc + i * 8));
+    }
+    if (page_write(fd, par_pg, pb) != PATRA_OK) {
+        page_free(fd, hdr, rpg);
+        _bt_err_set(1);
+        return root;
+    }
 
     store64(sx + SX_PDEPTH, depth - 1);
     return _bt_push_up(fd, hdr, root, par_pg, mid_key, rpg, sx);
@@ -504,7 +555,7 @@ fn btree_insert(fd, hdr, root, key, val): i64 {
 
     if (nk < BT_MAX_KEYS) {
         _bt_leaf_ins(buf, key, val);
-        page_write(fd, leaf_pg, buf);
+        if (page_write(fd, leaf_pg, buf) != PATRA_OK) { _bt_err_set(1); }
         pg_free(buf);
         return root;
     }
@@ -556,15 +607,14 @@ fn btree_insert(fd, hdr, root, key, val): i64 {
     }
     var rpg = _bt_take(fd, hdr, &sx);
 
-    # Left half stays in leaf_pg
-    store64(buf + BT_NKEYS, split);
-    for (var i = 0; i < split; i = i + 1) {
-        store64(buf + BT_KEYS + i * 8, load64(tk + i * 8));
-        store64(buf + BT_VALS + i * 8, load64(tv + i * 8));
-    }
-    page_write(fd, leaf_pg, buf);
-
-    # Right half in new page
+    # 1.17.0: the right half first, to its new page, then the left half over
+    # the leaf — a failed write leaves the leaf whole and an unreferenced page,
+    # given back, where the old order left the leaf cut to 32 keys and keys
+    # 32..63 in no leaf at all. The leaf is rebuilt from `tk` / `tv`, so `buf`
+    # serves both: the left half is laid over the right in the same buffer,
+    # whose header words are already a leaf's and whose slots past the right
+    # half are already zero. A second memset of the page cost 3,400
+    # instructions per INSERT (one split in 32 rows; memset is a byte loop).
     memset(buf, 0, PAGE_SIZE);
     store64(buf + BT_TYPE, PAGE_BTREE);
     store64(buf + BT_LEAF, 1);
@@ -574,11 +624,28 @@ fn btree_insert(fd, hdr, root, key, val): i64 {
         store64(buf + BT_KEYS + i * 8, load64(tk + (split + i) * 8));
         store64(buf + BT_VALS + i * 8, load64(tv + (split + i) * 8));
     }
-    page_write(fd, rpg, buf);
+    var lw = page_write(fd, rpg, buf);
+
+    # Left half stays in leaf_pg. The right half filled slots 0..31 and the
+    # left half overwrites exactly those; 32..63 are the memset's zeros.
+    if (lw == PATRA_OK) {
+        store64(buf + BT_NKEYS, split);
+        for (var i = 0; i < split; i = i + 1) {
+            store64(buf + BT_KEYS + i * 8, load64(tk + i * 8));
+            store64(buf + BT_VALS + i * 8, load64(tv + i * 8));
+        }
+        lw = page_write(fd, leaf_pg, buf);
+    }
 
     _pt_free(tk);
     _pt_free(tv);
     pg_free(buf);
+    if (lw != PATRA_OK) {
+        page_free(fd, hdr, rpg);
+        _bt_unreserve(fd, hdr, &sx);
+        _bt_err_set(1);
+        return root;
+    }
 
     var nroot = _bt_push_up(fd, hdr, root, leaf_pg, sep, rpg, &sx);
     _bt_unreserve(fd, hdr, &sx);
@@ -760,7 +827,11 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth): i64 {
                 }
             }
         }
-        if (modified != 0) { page_write(fd, pg, buf); }
+        if (modified != 0) {
+            # 1.17.0: checked — a repoint or tombstone that did not reach the
+            # file left an entry naming a row that moved or went away.
+            if (page_write(fd, pg, buf) != PATRA_OK) { _bt_err_set(1); }
+        }
     } else {
         # First child that can hold `key`, then onward while the separators
         # still allow it — the same rule _bt_rwalk uses with lo == hi == key.
@@ -878,7 +949,12 @@ fn _bt_leaf_compact(fd, pg): i64 {
     var reclaimed = nk - kept;
     if (reclaimed > 0) {
         store64(buf + BT_NKEYS, kept);
-        page_write(fd, pg, buf);
+        # 1.17.0: checked. VACUUM learns of a failure through page_write's
+        # per-statement record (page.cyr _pt_wfail_*), not _bt_err.
+        if (page_write(fd, pg, buf) != PATRA_OK) {
+            _bt_err_set(1);
+            reclaimed = 0;
+        }
     }
     pg_free(buf);
     return reclaimed;
@@ -914,5 +990,6 @@ fn _bt_compact_walk(fd, hdr, pg, depth): i64 {
 # Reclaim all tombstoned (lazy-deleted) entries in the tree. Safe to call
 # concurrently with nothing (caller holds write lock). Returns count reclaimed.
 fn btree_compact(fd, hdr, root): i64 {
+    _bt_err_set(0);
     return _bt_compact_walk(fd, hdr, root, 0);
 }

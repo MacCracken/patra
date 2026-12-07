@@ -27,7 +27,8 @@ the `issues/` convention.
 
 ## Open requests
 
-*None.*
+- [`2026-10-30-sit-delete-update-by-index.md`](2026-10-30-sit-delete-update-by-index.md) — sit 1.13.0: `DELETE` / `UPDATE` with `WHERE <indexed column> = …` scan the table instead of using the B-tree.
+- [`2026-10-30-sit-transaction-syncs-per-page.md`](2026-10-30-sit-transaction-syncs-per-page.md) — sit 1.13.0: a transaction `fdatasync`s its WAL once per page it touches.
 
 Five requests have shipped and are indexed in [`archive/`](archive/): the
 yeo-cy-test concurrent-readers P2 (v1.12.0) and insert-returning-id (v1.11.5),

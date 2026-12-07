@@ -8850,48 +8850,58 @@ fn _sw_index_ok(db, name, nlen): i64 {
     var schema = 0;
     if (_tbl_open(fd, hdr, name, nlen, &idx, &spg, &schema) != PATRA_OK) { return 1; }
     var ncols = _sch_ncols_clamped(schema);
-    var ic = load64(schema + SCH_IDX_COL);
-    var root = load64(schema + SCH_IDX_ROOT);
     var ok = 1;
-    if (ic >= 0 && root != 0) {
-        var rsz = row_compute_size(schema, ncols);
-        var out = fl_alloc(8 * 4096);
-        var buf = fl_alloc(PAGE_SIZE);
-        var rows = 0;
-        var cur = load64(_tbl_entry(hdr, idx) + TBL_ROOT);
-        var hops = 0;
-        while (cur != 0) {
-            hops = hops + 1;
-            if (hops > 100000) {
-                ok = 0;
-                cur = 0;
-                continue;
-            }
-            page_read(fd, cur, buf);
-            var nr = _dp_nrows_clamped(buf, rsz);
-            for (var i = 0; i < nr; i = i + 1) {
-                var key = _idx_key_from_row(schema, ncols, ic, buf + DP_DATA + i * rsz);
-                var n = btree_search(fd, hdr, root, key, out, 4096);
-                var hits = 0;
-                for (var j = 0; j < n; j = j + 1) {
-                    if (load64(out + j * 8) == _bt_mkref(cur, i)) { hits = hits + 1; }
-                }
-                if (hits != 1) { ok = 0; }
-                rows = rows + 1;
-            }
-            cur = load64(buf + DP_NEXT);
+    # 1.17.0: every index slot — the primary and each named index.
+    var nslots = _ix_slots(schema);
+    for (var k = 0; k < nslots; k = k + 1) {
+        var ic = _ix_col(schema, ncols, k);
+        if (ic >= 0) {
+            if (_sw_slot_ok(fd, hdr, idx, schema, ncols, ic, load64(_ix_root_at(schema, k))) == 0) { ok = 0; }
         }
-        var lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
-        var n2 = _bt_range(fd, hdr, root, lo, 0x7FFFFFFFFFFFFFFF, out, 4096);
-        var live = 0;
-        for (var j2 = 0; j2 < n2; j2 = j2 + 1) {
-            if (load64(out + j2 * 8) != (0 - 1)) { live = live + 1; }
-        }
-        if (live != rows) { ok = 0; }
-        fl_free(out);
-        fl_free(buf);
     }
     pg_free(schema);
+    return ok;
+}
+
+# One index (column `ic`, tree `root`) against table `idx`'s rows.
+fn _sw_slot_ok(fd, hdr, idx, schema, ncols, ic, root): i64 {
+    var ok = 1;
+    var rsz = row_compute_size(schema, ncols);
+    var out = fl_alloc(8 * 4096);
+    var buf = fl_alloc(PAGE_SIZE);
+    var rows = 0;
+    var cur = load64(_tbl_entry(hdr, idx) + TBL_ROOT);
+    var hops = 0;
+    while (cur != 0) {
+        hops = hops + 1;
+        if (hops > 100000) {
+            ok = 0;
+            cur = 0;
+            continue;
+        }
+        page_read(fd, cur, buf);
+        var nr = _dp_nrows_clamped(buf, rsz);
+        for (var i = 0; i < nr; i = i + 1) {
+            var key = _idx_key_from_row(schema, ncols, ic, buf + DP_DATA + i * rsz);
+            var n = btree_search(fd, hdr, root, key, out, 4096);
+            var hits = 0;
+            for (var j = 0; j < n; j = j + 1) {
+                if (load64(out + j * 8) == _bt_mkref(cur, i)) { hits = hits + 1; }
+            }
+            if (hits != 1) { ok = 0; }
+            rows = rows + 1;
+        }
+        cur = load64(buf + DP_NEXT);
+    }
+    var lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    var n2 = _bt_range(fd, hdr, root, lo, 0x7FFFFFFFFFFFFFFF, out, 4096);
+    var live = 0;
+    for (var j2 = 0; j2 < n2; j2 = j2 + 1) {
+        if (load64(out + j2 * 8) != (0 - 1)) { live = live + 1; }
+    }
+    if (live != rows) { ok = 0; }
+    fl_free(out);
+    fl_free(buf);
     return ok;
 }
 
@@ -8910,6 +8920,17 @@ fn _sw_index_ok(db, name, nlen): i64 {
 # table must read whole — count, scan, index and TEXT / BYTES agreeing — and a
 # transaction whose COMMIT was refused must be exactly as before BEGIN.
 #ifdef CYRIUS_TARGET_LINUX
+# The first result other than PATRA_OK of the statements _sw_act ran (1.17.0):
+# the write sweep asks whether a failed page write was reported.
+var _sw_err = 0;
+
+fn _sw_note(r): i64 {
+    if (r != PATRA_OK) { if (_sw_err == PATRA_OK) { _sw_err = r; } }
+    return r;
+}
+
+fn _sw_x(db, sql): i64 { return _sw_note(patra_exec(db, sql)); }
+
 fn _sw_rows(db, sql): i64 {
     var rs = patra_query(db, sql);
     if (rs == 0) { return 0 - 1; }
@@ -8929,7 +8950,7 @@ fn _sw_ins_a(db, i): i64 {
     store8(b + 44, 48 + i / 100);
     store8(b + 45, 48 + (i / 10) % 10);
     store8(b + 46, 48 + i % 10);
-    var r = patra_exec(db, b);
+    var r = _sw_note(patra_exec(db, b));
     fl_free(b);
     return r;
 }
@@ -8947,7 +8968,7 @@ fn _sw_ins_b(db, k): i64 {
     memset(blob, 65 + k % 26, 6000);
     store64(bptrs + 8, blob);
     store64(blens + 8, 6000);
-    var r = patra_insert_row(db, "b", 1, 2, types, ivals, 0, 0, bptrs, blens);
+    var r = _sw_note(patra_insert_row(db, "b", 1, 2, types, ivals, 0, 0, bptrs, blens));
     fl_free(blob);
     fl_free(types);
     fl_free(ivals);
@@ -8965,9 +8986,13 @@ fn _sw_ins_b(db, k): i64 {
 fn _sw_setup(db, sc): i64 {
     patra_exec(db, "CREATE TABLE a (x INT, y STR, z TEXT)");
     if (sc != 5) { patra_exec(db, "CREATE INDEX ON a (x)"); }
+    # 1.17.0: a named index on each table, so every scenario keeps those too —
+    # a STR one on a, an INT one on b beside its primary on the same column.
+    patra_exec(db, "CREATE INDEX a_y ON a (y)");
     for (var i = 0; i < 60; i = i + 1) { _sw_ins_a(db, i); }
     patra_exec(db, "CREATE TABLE b (k INT, data BYTES)");
     patra_exec(db, "CREATE INDEX ON b (k)");
+    patra_exec(db, "CREATE INDEX b_k ON b (k)");
     for (var j = 0; j < 3; j = j + 1) { _sw_ins_b(db, j); }
     if (sc == 7) { patra_exec(db, "DELETE FROM a WHERE x < 30"); }
     patra_exec(db, "CREATE TABLE f (t TEXT)");
@@ -9021,17 +9046,17 @@ fn _sw_readall(db, sql): i64 {
 fn _sw_act(db, sc): i64 {
     if (sc == 1) { for (var i = 60; i < 75; i = i + 1) { _sw_ins_a(db, i); } }
     if (sc == 2) { for (var k = 10; k < 14; k = k + 1) { _sw_ins_b(db, k); } }
-    if (sc == 3) { patra_exec(db, "UPDATE a SET x = 500, y = 'zz', z = 'a longer text value' WHERE x < 30"); }
+    if (sc == 3) { _sw_x(db, "UPDATE a SET x = 500, y = 'zz', z = 'a longer text value' WHERE x < 30"); }
     if (sc == 4) {
-        patra_exec(db, "DELETE FROM a WHERE x < 20");
-        patra_exec(db, "DELETE FROM b WHERE k = 1");
+        _sw_x(db, "DELETE FROM a WHERE x < 20");
+        _sw_x(db, "DELETE FROM b WHERE k = 1");
     }
-    if (sc == 5) { patra_exec(db, "CREATE INDEX ON a (x)"); }
+    if (sc == 5) { _sw_x(db, "CREATE INDEX ON a (x)"); }
     if (sc == 6) {
-        patra_exec(db, "DROP TABLE a");
-        patra_exec(db, "DROP TABLE b");
+        _sw_x(db, "DROP TABLE a");
+        _sw_x(db, "DROP TABLE b");
     }
-    if (sc == 7) { patra_exec(db, "VACUUM a"); }
+    if (sc == 7) { _sw_x(db, "VACUUM a"); }
     if (sc == 8) {
         _sw_readall(db, "SELECT * FROM a");
         _sw_readall(db, "SELECT * FROM a WHERE x = 7");
@@ -9048,7 +9073,7 @@ fn _sw_act(db, sc): i64 {
             for (var p = 0; p < 5; p = p + 1) {
                 patra_bind_int(st, 0, 200 + p);
                 patra_bind_text(st, 1, "pp", 2);
-                patra_exec_prepared(db, st);
+                _sw_note(patra_exec_prepared(db, st));
             }
             patra_finalize(st);
         }
@@ -9061,21 +9086,21 @@ fn _sw_act(db, sc): i64 {
         }
     }
     if (sc == 10) {
-        patra_exec(db, "ALTER TABLE a RENAME COLUMN y TO w");
-        patra_exec(db, "ALTER TABLE b RENAME TO bb");
-        patra_exec(db, "CREATE TABLE d (p INT AUTOINCREMENT, q TEXT)");
-        patra_exec(db, "INSERT INTO d (q) VALUES ('dd')");
+        _sw_x(db, "ALTER TABLE a RENAME COLUMN y TO w");
+        _sw_x(db, "ALTER TABLE b RENAME TO bb");
+        _sw_x(db, "CREATE TABLE d (p INT AUTOINCREMENT, q TEXT)");
+        _sw_x(db, "INSERT INTO d (q) VALUES ('dd')");
         # An escaped quote: the statement runs from a copy of its text.
-        patra_exec(db, "INSERT INTO d (q) VALUES ('it''s')");
+        _sw_x(db, "INSERT INTO d (q) VALUES ('it''s')");
     }
     if (sc == 11) {
-        patra_exec(db, "CREATE INDEX ON a (x)");
-        patra_exec(db, "CREATE INDEX ON b (k)");
+        _sw_x(db, "CREATE INDEX ON a (x)");
+        _sw_x(db, "CREATE INDEX ON b (k)");
     }
     # One ALTER per scenario: a DROP COLUMN after an ADD rebuilds the table
     # and its index from scratch, and would hide what the ADD left.
-    if (sc == 12) { patra_exec(db, "ALTER TABLE a ADD COLUMN w INT"); }
-    if (sc == 14) { patra_exec(db, "ALTER TABLE a DROP COLUMN y"); }
+    if (sc == 12) { _sw_x(db, "ALTER TABLE a ADD COLUMN w INT"); }
+    if (sc == 14) { _sw_x(db, "ALTER TABLE a DROP COLUMN y"); }
     return 0;
 }
 
@@ -9533,6 +9558,161 @@ fn test_statements_survive_refused_allocations() {
     return 0;
 }
 
+# -- 1.17.0: a page write that fails anywhere in any statement is reported --
+#
+# tbl_insert discarded all three of its page_write results, so a row lost to a
+# full disk or an I/O error was reported stored (issue 2026-11-05, from
+# agnostic); about twenty other callers discarded theirs too. This sweeps the
+# write seam (`_pt_write_fail_*`, src/file.cyr) over every page write the
+# statements of the allocation sweep make, one forked child per failure point,
+# failing from the k-th write on or only the k-th. A failed write must make its
+# statement fail. Inside a transaction COMMIT must then refuse and leave the
+# database exactly as before BEGIN, every table reading whole (_sw_check).
+# Outside one there is no undo, so less is asked: the file reopens, its
+# on-disk free list is all free pages, and every TEXT and BYTES value a row
+# names still reads — a page given back before the write that stopped naming
+# it would fail that.
+#ifdef CYRIUS_TARGET_LINUX
+fn _ww_arm(fd, k, once): i64 {
+    _pt_write_fail_hits = 0;
+    _pt_write_fail_fd = fd;
+    _pt_write_fail_skip = k;
+    _pt_write_fail_once = once;
+    _pt_write_fail_on = 1;
+    return 0;
+}
+
+fn _ww_disarm(): i64 {
+    _pt_write_fail_on = 0;
+    _pt_write_fail_once = 0;
+    return 0;
+}
+
+# Every BYTES value in b (or bb) reads: 1 = fine.
+fn _ww_bytes_ok(db): i64 {
+    var rs = patra_query(db, "SELECT * FROM b");
+    if (rs == 0) { rs = patra_query(db, "SELECT * FROM bb"); }
+    if (rs == 0) { return 1; }
+    var code = 1;
+    var bb = fl_alloc(8192);
+    for (var r = 0; r < patra_result_count(rs); r = r + 1) {
+        if (patra_result_read_bytes(db, rs, r, 1, bb) != PATRA_OK) { code = 6; }
+    }
+    fl_free(bb);
+    patra_result_free(rs);
+    return code;
+}
+
+# Autocommit after a failed write: 2 reopen, 8 free list, 6 TEXT / BYTES.
+fn _ww_check_ac(): i64 {
+    var db = patra_open(_tpath);
+    if (db == 0) { return 2; }
+    if (_sw_freelist_ok(db) == 0) {
+        patra_close(db);
+        return 8;
+    }
+    var code = 1;
+    if (_wr_n(db, "SELECT COUNT(*) FROM a") >= 0) {
+        if (_sw_readall(db, "SELECT * FROM a") != 0) { code = 6; }
+    }
+    if (code == 1) { code = _ww_bytes_ok(db); }
+    if (code == 1) {
+        if (_wr_n(db, "SELECT COUNT(*) FROM d") >= 0) {
+            if (_sw_readall(db, "SELECT * FROM d") != 0) { code = 6; }
+        }
+    }
+    patra_close(db);
+    return code;
+}
+
+# One failure point: 0 = no write failed (the sweep is done), 1 = fine, 11 a
+# statement whose write failed returned PATRA_OK, 12 a COMMIT over one
+# succeeded, else _sw_check's / _ww_check_ac's code.
+fn _ww_child(sc, tx, once, k): i64 {
+    var db = _sw_open_copy();
+    if (db == 0) { return 98; }
+    var base = _wr_n(db, "SELECT COUNT(*) FROM a");
+    var cr = PATRA_OK;
+    if (tx != 0) { patra_begin(db); }
+    _sw_err = PATRA_OK;
+    _ww_arm(_db_fd(db), k, once);
+    _sw_act(db, sc);
+    _ww_disarm();
+    var serr = _sw_err;
+    if (tx != 0) { cr = patra_commit(db); }
+    var fired = _pt_write_fail_hits;
+    patra_close(db);
+    if (fired == 0) { return 0; }
+    if (serr == PATRA_OK) { return 11; }
+    if (tx != 0) {
+        if (cr == PATRA_OK) { return 12; }
+        return _sw_check(sc, tx, cr, base);
+    }
+    return _ww_check_ac();
+}
+
+# Defects over the four modes (autocommit / a transaction, failing from k on /
+# only at k); -1 if a sweep never finished, -2 if the setup failed or the
+# scenario reports an error with no failure at all (the check would be vacuous).
+fn _ww_all(sc): i64 {
+    if (_sw_template(sc) == 0) { return 0 - 2; }
+    var db0 = _sw_open_copy();
+    _sw_err = PATRA_OK;
+    _sw_act(db0, sc);
+    patra_close(db0);
+    if (_sw_err != PATRA_OK) { return 0 - 2; }
+    var bad = 0;
+    for (var mode = 0; mode < 4; mode = mode + 1) {
+        var k = 0;
+        var done = 0;
+        while (done == 0) {
+            var pid = sys_fork();
+            if (pid == 0) { sys_exit(_ww_child(sc, mode % 2, mode / 2, k)); }
+            var st[8];
+            sys_waitpid(pid, &st, 0);
+            var w = load64(&st) & 65535;
+            var code = w >> 8;
+            if ((w & 127) != 0) { code = 100 + (w & 127); }
+            if (code == 0) { done = 1; }
+            if (code >= 2) {
+                bad = bad + 1;
+                println("  write sweep: scenario / mode / k / code:");
+                fmt_int(sc); print(" ", 1); fmt_int(mode); print(" ", 1);
+                fmt_int(k); print(" ", 1); fmt_int(code); println("");
+            }
+            k = k + 1;
+            if (k > 3000) {
+                done = 1;
+                bad = 0 - 1;
+            }
+        }
+        if (bad < 0) { mode = 4; }
+    }
+    return bad;
+}
+#endif
+
+fn test_statements_report_failed_writes() {
+    test_group("every statement reports a page write that failed (1.17.0)");
+    #ifdef CYRIUS_TARGET_LINUX
+    assert_eq(_ww_all(1), 0, "INSERT: TEXT rows into an indexed table, through a leaf split");
+    assert_eq(_ww_all(2), 0, "patra_insert_row: BYTES rows into an indexed table");
+    assert_eq(_ww_all(3), 0, "UPDATE: the indexed key, a STR and a TEXT column");
+    assert_eq(_ww_all(4), 0, "DELETE: TEXT rows from one table, a BYTES row from another");
+    assert_eq(_ww_all(5), 0, "CREATE INDEX over existing rows");
+    assert_eq(_ww_all(6), 0, "DROP TABLE, with TEXT and BYTES chains and an index");
+    assert_eq(_ww_all(7), 0, "VACUUM");
+    assert_eq(_ww_all(9), 0, "prepared INSERT");
+    assert_eq(_ww_all(10), 0, "RENAME COLUMN, RENAME TO, CREATE TABLE, AUTOINCREMENT");
+    assert_eq(_ww_all(11), 0, "CREATE INDEX over an existing index");
+    assert_eq(_ww_all(12), 0, "ALTER ADD COLUMN on an indexed table");
+    assert_eq(_ww_all(14), 0, "ALTER DROP COLUMN on an indexed table");
+    cleanup();
+    xunlink(_wpath());
+    #endif
+    return 0;
+}
+
 # -- 1.16.2: an INSERT refused after writing a TEXT chain gives the chain back --
 #
 # INSERT writes a TEXT column's chain when its value is bound. A later value
@@ -9934,6 +10114,870 @@ fn test_open_flags() {
     xunlink(_wpath());
 }
 
+# -- 1.17.0: patra's descriptors are close-on-exec ------------------------
+# (issue 2026-10-20, from sit 1.12.2: a consumer's child process held the
+# database, and the WAL, open read-write for as long as it ran.)
+
+# 1 if `fd` carries FD_CLOEXEC, 0 if it does not, -1 if it is not open (or the
+# target cannot ask).
+fn _t_cloexec(fd): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var f = sys_fcntl(fd, F_GETFD, 0);
+    if (f < 0) { return 0 - 1; }
+    if ((f & FD_CLOEXEC) != 0) { return 1; }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - 1;
+    #endif
+}
+
+# Write the decimal digits of `n` (>= 0) at `p`; returns the end.
+fn _t_putu(p, n): i64 {
+    var tmp[32];
+    var k = 0;
+    if (n == 0) { store8(&tmp, 48); k = 1; }
+    while (n > 0) {
+        store8(&tmp + k, 48 + n % 10);
+        n = n / 10;
+        k = k + 1;
+    }
+    for (var i = 0; i < k; i = i + 1) { store8(p + i, load8(&tmp + k - 1 - i)); }
+    return p + k;
+}
+
+fn _t_puts(p, s): i64 {
+    var n = strlen(s);
+    memcpy(p, s, n);
+    return p + n;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# A child of this process execs `/bin/sh -c 'test ! -e /proc/self/fd/A && test
+# ! -e /proc/self/fd/B'` (`test` is a builtin, so /proc/self is the exec'd
+# shell). Returns its exit status: 0 when neither descriptor crossed the exec.
+fn _t_exec_sees(a, b): i64 {
+    var cmd = fl_alloc(256);
+    var p = _t_puts(cmd, "test ! -e /proc/self/fd/");
+    p = _t_putu(p, a);
+    p = _t_puts(p, " && test ! -e /proc/self/fd/");
+    p = _t_putu(p, b);
+    store8(p, 0);
+    var argv[32];
+    store64(&argv, "/bin/sh");
+    store64(&argv + 8, "-c");
+    store64(&argv + 16, cmd);
+    store64(&argv + 24, 0);
+    var envp[8];
+    store64(&envp, 0);
+    var pid = sys_fork();
+    if (pid == 0) {
+        sys_execve("/bin/sh", &argv, &envp);
+        sys_exit(127);
+    }
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    fl_free(cmd);
+    return (load32(&st) >> 8) & 255;
+}
+#endif
+
+var _jpath_cx = _scr("/tmp/patra_test_cloexec.jsonl");
+
+fn test_descriptors_close_on_exec() {
+    test_group("patra's descriptors are close-on-exec (1.17.0)");
+    #ifdef CYRIUS_TARGET_LINUX
+    cleanup();
+    xunlink(_wpath());
+    xunlink(_jpath_cx);
+    # Premise: the probe sees a descriptor a child inherits.
+    var plain = file_open("/dev/null", O_RDONLY, 0);
+    var plain2 = file_open("/dev/null", O_RDONLY, 0);
+    assert_eq(_t_cloexec(plain), 0, "premise: a plain open is not close-on-exec");
+    assert(_t_exec_sees(plain, plain2) != 0, "premise: an exec'd child sees an inherited descriptor");
+    sys_close(plain);
+    sys_close(plain2);
+
+    var db = patra_open(_tpath);                        # _pt_file_create
+    var fd = load64(db + DB_FD);
+    assert_eq(_t_cloexec(fd), 1, "a created database's descriptor is close-on-exec");
+    patra_exec(db, "CREATE TABLE t (id INT, v INT)");
+    patra_close(db);
+    db = patra_open(_tpath);                            # _pt_file_open
+    fd = load64(db + DB_FD);
+    assert_eq(_t_cloexec(fd), 1, "an opened database's descriptor is close-on-exec");
+    assert_eq(patra_begin(db), PATRA_OK, "begin creates the WAL");
+    assert_eq(patra_exec(db, "INSERT INTO t VALUES (1, 1)"), PATRA_OK, "insert in the transaction");
+    var slot = _wal_find(fd);
+    var wfd = 0 - 1;
+    if (slot != 0) { wfd = load64(slot + WS_WALFD); }
+    assert(wfd >= 0, "the transaction holds a WAL descriptor");
+    assert_eq(_t_cloexec(wfd), 1, "the WAL's descriptor is close-on-exec");
+    assert_eq(_t_exec_sees(fd, wfd), 0, "an exec'd child holds neither the database nor the WAL");
+    patra_rollback(db);
+    patra_close(db);
+
+    var jfd = jsonl_open(_jpath_cx);
+    assert(jfd >= 0, "jsonl_open");
+    assert_eq(_t_cloexec(jfd), 1, "a JSONL descriptor is close-on-exec");
+    jsonl_close(jfd);
+    xunlink(_jpath_cx);
+    cleanup();
+    #endif
+}
+
+# -- 1.17.0: a database and its WAL are created owner-only -----------------
+# (issue 2026-11-05, from agnostic 0.2.2's audit: both were created 0644.)
+
+# Permission bits of `path`, or -1 (or a target that cannot stat).
+fn _t_mode(path): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var st[STAT_BUFSZ];
+    if (xstat(path, &st) != 0) { return 0 - 1; }
+    return load32(&st + STAT_MODE) & 511;
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    return 0 - 1;
+    #endif
+}
+
+fn test_files_created_owner_only() {
+    test_group("a database and its WAL are created 0600; a WAL takes its database's mode (1.17.0)");
+    #ifdef CYRIUS_TARGET_LINUX
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    assert_eq(_t_mode(_tpath), 384, "a new database is 0600");
+    patra_exec(db, "CREATE TABLE t (id INT, v INT)");
+    assert_eq(patra_begin(db), PATRA_OK, "begin");
+    patra_exec(db, "INSERT INTO t VALUES (1, 1)");
+    assert_eq(_t_mode(_wpath()), 384, "a 0600 database's WAL is 0600");
+    patra_rollback(db);
+
+    # Shared through its group: its WAL follows, so a member can recover it.
+    var fd = load64(db + DB_FD);
+    sys_fchmod(fd, 432);                                   # 0660
+    assert_eq(patra_begin(db), PATRA_OK, "begin on a 0660 database");
+    patra_exec(db, "INSERT INTO t VALUES (2, 2)");
+    assert_eq(_t_mode(_wpath()), 432, "a 0660 database's WAL is 0660");
+    patra_rollback(db);
+
+    # A database made before 1.17.0 keeps its 0644: patra_open does not touch
+    # the mode of a file it did not create.
+    sys_fchmod(fd, 420);
+    patra_close(db);
+    db = patra_open(_tpath);
+    assert_eq(_t_mode(_tpath), 420, "patra_open leaves an existing database's mode alone");
+
+    # A leftover WAL that BEGIN truncates and reuses is set to the database's
+    # mode too, not left as it was found. Planted after the open so recovery
+    # does not see it (it refuses it as no WAL at BEGIN, and leaves it).
+    var lfd = file_open(_wpath(), O_RDWR | O_CREAT | O_TRUNC, 438);
+    sys_fchmod(lfd, 438);                                  # 0666
+    sys_write(lfd, "junk", 4);
+    sys_close(lfd);
+    assert_eq(_t_mode(_wpath()), 438, "premise: the leftover WAL is 0666");
+    assert_eq(patra_begin(db), PATRA_OK, "begin over a leftover WAL");
+    patra_exec(db, "INSERT INTO t VALUES (3, 3)");
+    assert_eq(_t_mode(_wpath()), 420, "the reused WAL takes the 0644 database's mode");
+    patra_rollback(db);
+    patra_close(db);
+    cleanup();
+    xunlink(_wpath());
+    #endif
+}
+
+# -- 1.17.0: patra_open + patra_close keep nothing ------------------------
+# (issue 2026-10-20, from sit 1.12.2: the WAL path came from the bump
+# allocator, so every open kept plen + 5 bytes for the life of the process.)
+
+var _tpath_long = _scr("/tmp/patra_test_open_close_keeps_nothing_a_path_long_enough_to_be_measured_in_a_round_of_opens.patra");
+
+fn test_open_close_keeps_nothing() {
+    test_group("patra_open + patra_close keep no bump memory (1.17.0)");
+    xunlink(_tpath_long);
+    var db = patra_open(_tpath_long);
+    assert(db != 0, "open (create)");
+    patra_exec(db, "CREATE TABLE t (id INT, v INT)");
+    patra_close(db);
+    # One warm round: the freelist may carve its first block of a size class
+    # from the bump arena; every later round must reuse it.
+    db = patra_open(_tpath_long);
+    patra_close(db);
+    var before = alloc_used();
+    # The freelist's own arena (lib/freelist.cyr): a block patra_close failed
+    # to give back is carved fresh from it on the next round, which the bump
+    # count does not see.
+    var fa = _fl_arena;
+    var fpos = _fl_arena_pos;
+    var ok = 1;
+    for (var i = 0; i < 100; i = i + 1) {
+        db = patra_open(_tpath_long);
+        if (db == 0) { ok = 0; }
+        patra_close(db);
+    }
+    assert_eq(ok, 1, "100 rounds open");
+    assert_eq(alloc_used() - before, 0, "100 rounds of open + close keep 0 bump bytes");
+    assert_eq(_fl_arena, fa, "... and take no new freelist arena");
+    assert_eq(_fl_arena_pos - fpos, 0, "... and carve no block from the current one");
+
+    # WAL use through the handle is unchanged: rollback, commit and recovery
+    # find the WAL at the same path.
+    db = patra_open(_tpath_long);
+    assert_eq(patra_begin(db), PATRA_OK, "begin");
+    patra_exec(db, "INSERT INTO t VALUES (1, 1)");
+    assert_eq(patra_rollback(db), PATRA_OK, "rollback");
+    assert_eq(patra_begin(db), PATRA_OK, "begin again");
+    patra_exec(db, "INSERT INTO t VALUES (2, 2)");
+    assert_eq(patra_commit(db), PATRA_OK, "commit");
+    var rs = patra_query(db, "SELECT * FROM t");
+    assert_eq(patra_result_count(rs), 1, "only the committed row");
+    patra_result_free(rs);
+    patra_close(db);
+
+    # An open refused for a corrupt header gives the path back too. The table's
+    # column count is put out of range; the magic stays, so the refusal comes
+    # from the locked verdict after the path was built.
+    var fd = _pt_file_open(_tpath_long);
+    var hdr = pg_alloc();
+    patra_hdr_read(fd, hdr);
+    store64(_tbl_entry(hdr, 0) + TBL_NCOLS, 100000);
+    patra_hdr_write(fd, hdr);
+    pg_free(hdr);
+    sys_close(fd);
+    var lv = sakshi_get_level();
+    sakshi_set_level(SK_FATAL);                 # 101 "corrupt header" lines
+    db = patra_open(_tpath_long);
+    assert_eq(db, 0, "premise: a corrupt header refuses the open");
+    fa = _fl_arena;
+    fpos = _fl_arena_pos;
+    var refused = 1;
+    for (var j = 0; j < 100; j = j + 1) {
+        if (patra_open(_tpath_long) != 0) { refused = 0; }
+    }
+    sakshi_set_level(lv);
+    assert_eq(refused, 1, "100 refused opens");
+    assert_eq(_fl_arena, fa, "a refused open takes no new freelist arena");
+    assert_eq(_fl_arena_pos - fpos, 0, "... and carves no block from the current one");
+    xunlink(_tpath_long);
+}
+
+# -- 1.17.0: a before-image that cannot be read is refused, not logged as zeros --
+#
+# _wal_log_page_inner folded a FAILED read of the page's current contents into
+# the past-EOF case, so the record was all zeros, its hash verified, and a
+# rollback — or crash recovery — wrote zeros over the live page; over the
+# header, a file patra_open refused. Found by majra 2.12.3 reading the fold
+# while chasing qemu-user's EFAULT race (issue 2026-10-31). The read seam
+# (`_pt_read_fail_*`, src/file.cyr) fails the before-image reads.
+fn _br_arm(fd, k): i64 {
+    _pt_read_fail_hits = 0;
+    _pt_read_fail_fd = fd;
+    _pt_read_fail_skip = k;
+    _pt_read_fail_once = 1;
+    _pt_read_fail_on = 1;
+    return 0;
+}
+
+fn _br_disarm(): i64 {
+    _pt_read_fail_on = 0;
+    _pt_read_fail_once = 0;
+    return 0;
+}
+
+# djb2 over the whole file: 0 if it cannot be read.
+fn _br_filesum(path): i64 {
+    var buf = fl_alloc(262144);
+    var n = file_read_all(path, buf, 262144);
+    var h = 5381;
+    for (var i = 0; i < n; i = i + 1) { h = h * 33 + load8(buf + i); }
+    fl_free(buf);
+    if (n <= 0) { return 0; }
+    return h + n;
+}
+
+# t (id INT, v INT): 10 committed rows, one data page with room to spare.
+fn _br_setup(): i64 {
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT, v INT)");
+    for (var i = 0; i < 10; i = i + 1) { patra_exec(db, "INSERT INTO t VALUES (1, 2)"); }
+    patra_close(db);
+    return 0;
+}
+
+# The before-image reads one INSERT makes in a fresh transaction on the setup
+# database: the data page, the index leaf, and the header, last.
+fn _br_reads_per_insert(): i64 {
+    _br_setup();
+    var db = patra_open(_tpath);
+    patra_begin(db);
+    _pt_read_fail_fd = _db_fd(db);
+    _pt_read_fail_skip = 1000;
+    _pt_read_fail_once = 0;
+    _pt_read_fail_on = 1;
+    patra_exec(db, "INSERT INTO t VALUES (3, 4)");
+    var n = 1000 - _pt_read_fail_skip;
+    _br_disarm();
+    patra_rollback(db);
+    patra_close(db);
+    return n;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# Crash with the header's before-image read failed: the child dies inside the
+# transaction, before COMMIT, leaving its WAL for the next open to replay.
+fn _br_crash_child(k): i64 {
+    var db = patra_open(_tpath);
+    patra_begin(db);
+    _br_arm(_db_fd(db), k);
+    patra_exec(db, "INSERT INTO t VALUES (3, 4)");
+    sys_exit(0);
+    return 0;
+}
+#endif
+
+fn test_before_image_read_failure_refused() {
+    test_group("a before-image that cannot be read is refused, not logged as zeros (1.17.0)");
+    var nreads = _br_reads_per_insert();
+    assert_eq(nreads, 3, "premise: an INSERT in a transaction logs three pages, the header last");
+
+    # The data page: its read fails, the statement fails, the page is untouched.
+    _br_setup();
+    var sum0 = _br_filesum(_tpath);
+    var db = patra_open(_tpath);
+    assert_eq(patra_begin(db), PATRA_OK, "begin");
+    _br_arm(_db_fd(db), 0);
+    var r = patra_exec(db, "INSERT INTO t VALUES (3, 4)");
+    _br_disarm();
+    assert_eq(_pt_read_fail_hits, 1, "the data page's before-image read failed");
+    assert_eq(r, PATRA_ERR_IO, "the INSERT fails with PATRA_ERR_IO");
+    assert_eq(_br_filesum(_tpath), sum0, "and the database file is not modified");
+    # patra_rollback reports PATRA_ERR_FULL for any transaction holding a
+    # refused write (wal_rollback's backstop, older than this) though the
+    # restore is complete; its effect is what is asserted.
+    patra_rollback(db);
+    assert_eq(_br_filesum(_tpath), sum0, "the rollback writes nothing over it");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 10, "the ten rows read back");
+    patra_close(db);
+
+    # COMMIT after it rolls back and says so.
+    db = patra_open(_tpath);
+    patra_begin(db);
+    _br_arm(_db_fd(db), 0);
+    patra_exec(db, "INSERT INTO t VALUES (3, 4)");
+    _br_disarm();
+    patra_exec(db, "INSERT INTO t VALUES (5, 6)");
+    assert_eq(patra_commit(db), PATRA_ERR_IO, "COMMIT rolls the transaction back: PATRA_ERR_IO");
+    assert_eq(_br_filesum(_tpath), sum0, "the file is exactly as before BEGIN");
+    patra_close(db);
+
+    # The header: the last before-image read of the INSERT.
+    db = patra_open(_tpath);
+    patra_begin(db);
+    _br_arm(_db_fd(db), nreads - 1);
+    r = patra_exec(db, "INSERT INTO t VALUES (3, 4)");
+    _br_disarm();
+    assert_eq(_pt_read_fail_hits, 1, "the header's before-image read failed");
+    assert_eq(r, PATRA_ERR_IO, "the INSERT fails with PATRA_ERR_IO");
+    patra_rollback(db);
+    patra_close(db);
+    db = patra_open(_tpath);
+    assert(db != 0, "the file opens after the rollback");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 10, "with its table and rows");
+    patra_close(db);
+    assert_eq(_br_filesum(_tpath), sum0, "byte for byte");
+
+    # Crash recovery: the child dies inside the transaction after the header's
+    # read failed; the next open replays its WAL.
+    #ifdef CYRIUS_TARGET_LINUX
+    var pid = sys_fork();
+    if (pid == 0) { _br_crash_child(nreads - 1); }
+    var st[8];
+    sys_waitpid(pid, &st, 0);
+    assert_eq(wal_exists(_wpath()), 1, "premise: the crashed transaction left its WAL");
+    db = patra_open(_tpath);
+    assert(db != 0, "the file opens after crash recovery");
+    assert_eq(wal_exists(_wpath()), 0, "the WAL was replayed and removed");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 10, "with its table and rows");
+    patra_close(db);
+    #endif
+
+    # A page past the old end of file still logs a zero before-image (a short
+    # read is not a failed one) and rolls back cleanly: 400 rows outgrow the
+    # data page and the index leaf.
+    db = patra_open(_tpath);
+    patra_begin(db);
+    for (var i = 0; i < 400; i = i + 1) { patra_exec(db, "INSERT INTO t VALUES (7, 8)"); }
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 410, "410 rows inside the transaction");
+    assert_eq(patra_rollback(db), PATRA_OK, "a transaction that grew the file rolls back");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 10, "to the ten rows");
+    var rs = patra_query(db, "SELECT * FROM t WHERE id = 1");
+    assert_eq(patra_result_count(rs), 10, "and the index agrees");
+    patra_result_free(rs);
+    patra_close(db);
+    cleanup();
+    xunlink(_wpath());
+}
+
+# -- 1.17.0: an over-length STR literal is refused, not cut to its prefix --
+# (issue 2026-11-05, from agnostic: a WHERE literal over 255 bytes was hashed
+# and laid into a row-sized key as its 255-byte prefix, where a write of the
+# same value is PATRA_ERR_ROWSZ.)
+
+# `head` + `n` bytes of 'A' + `tail`, NUL-terminated, into `out`.
+fn _ol_sql(out, head, n, tail): i64 {
+    var p = _t_puts(out, head);
+    memset(p, 65, n);
+    p = _t_puts(p + n, tail);
+    store8(p, 0);
+    return out;
+}
+
+fn test_overlong_str_literal_refused() {
+    test_group("an over-length STR literal is refused, not cut to its prefix (1.17.0)");
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE s (name STR, v INT)");
+    patra_exec(db, "CREATE INDEX ON s (name)");
+    var q = fl_alloc(1024);
+    # The longest value a STR holds: 255 bytes of 'A'.
+    assert_eq(patra_exec(db, _ol_sql(q, "INSERT INTO s VALUES ('", 255, "', 1)")), PATRA_OK,
+      "a 255-byte value is stored");
+
+    var rs = patra_query(db, _ol_sql(q, "SELECT * FROM s WHERE name = '", 255, "'"));
+    assert_eq(patra_result_count(rs), 1, "a 255-byte literal finds it");
+    patra_result_free(rs);
+    rs = patra_query(db, _ol_sql(q, "SELECT * FROM s WHERE name = '", 300, "'"));
+    assert_eq(rs, 0, "a 300-byte literal is refused (the query fails)");
+    rs = patra_query(db, _ol_sql(q, "SELECT * FROM s WHERE name != '", 300, "'"));
+    assert_eq(rs, 0, "for != too");
+    rs = patra_query(db, _ol_sql(q, "SELECT * FROM s WHERE name > '", 256, "'"));
+    assert_eq(rs, 0, "and an ordering, at 256 bytes");
+    assert_eq(patra_exec(db, _ol_sql(q, "UPDATE s SET v = 9 WHERE name = '", 300, "'")), PATRA_ERR_ROWSZ,
+      "UPDATE ... WHERE with one: PATRA_ERR_ROWSZ");
+    assert_eq(patra_exec(db, _ol_sql(q, "DELETE FROM s WHERE name = '", 300, "'")), PATRA_ERR_ROWSZ,
+      "DELETE ... WHERE with one: PATRA_ERR_ROWSZ");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM s WHERE v = 1"), 1, "the row is untouched");
+
+    # A LIKE pattern is not a value: one longer than 255 bytes still matches.
+    rs = patra_query(db, _ol_sql(q, "SELECT * FROM s WHERE name LIKE '", 255, "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%'"));
+    assert(rs != 0, "a 300-byte LIKE pattern is accepted");
+    assert_eq(patra_result_count(rs), 1, "and matches");
+    patra_result_free(rs);
+
+    # Bound through a prepared statement.
+    var st = patra_prepare(db, "SELECT * FROM s WHERE name = ?");
+    var lit = fl_alloc(512);
+    memset(lit, 65, 300);
+    patra_bind_text(st, 0, lit, 300);
+    assert_eq(patra_query_prepared(db, st), 0, "a bound 300-byte literal is refused");
+    patra_bind_text(st, 0, lit, 255);
+    rs = patra_query_prepared(db, st);
+    assert_eq(patra_result_count(rs), 1, "a bound 255-byte one finds the row");
+    patra_result_free(rs);
+    patra_finalize(st);
+
+    # patra_insert_row_or_ignore probed the index with the key cut to 255
+    # bytes, so the stored prefix matched and the call answered PATRA_OK as a
+    # duplicate; patra_insert_row of the same row answered PATRA_ERR_ROWSZ.
+    var types = fl_alloc(16);
+    var ivals = fl_alloc(16);
+    var sptrs = fl_alloc(16);
+    var slens = fl_alloc(16);
+    store64(types, COL_STR);
+    store64(types + 8, COL_INT);
+    store64(sptrs, lit);
+    store64(slens, 300);
+    store64(ivals + 8, 2);
+    assert_eq(patra_insert_row_or_ignore(db, "s", 1, 2, types, ivals, sptrs, slens, 0, 0), PATRA_ERR_ROWSZ,
+      "patra_insert_row_or_ignore refuses a 300-byte STR key");
+    assert_eq(patra_insert_row(db, "s", 1, 2, types, ivals, sptrs, slens, 0, 0), PATRA_ERR_ROWSZ,
+      "as patra_insert_row does");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM s"), 1, "nothing was stored");
+    fl_free(types); fl_free(ivals); fl_free(sptrs); fl_free(slens);
+    fl_free(lit);
+    fl_free(q);
+    patra_close(db);
+    cleanup();
+}
+
+# -- 1.17.0: a named index is added beside the primary, and kept ------------
+# (issue 2026-11-06, from agnostic: one index per table, so a listing by scope
+# newest-first read every row of the scope.)
+
+# "INSERT INTO c VALUES ('s<k>', <sub>, <id>, 'text <id>')"
+fn _nx_ins(db, k, sub, id): i64 {
+    var b = fl_alloc(160);
+    var p = _t_puts(b, "INSERT INTO c VALUES ('s");
+    p = _t_putu(p, k);
+    p = _t_puts(p, "', ");
+    p = _t_putu(p, sub);
+    p = _t_puts(p, ", ");
+    p = _t_putu(p, id);
+    p = _t_puts(p, ", 'text ");
+    p = _t_putu(p, id);
+    p = _t_puts(p, "')");
+    store8(p, 0);
+    var r = patra_exec(db, b);
+    fl_free(b);
+    return r;
+}
+
+# The named indexes of table c: how many, and the slot named `nm`'s column.
+fn _nx_named(db): i64 {
+    var idx = 0;
+    var spg = 0;
+    var schema = 0;
+    if (_tbl_open(_db_fd(db), _db_hdr(db), "c", 1, &idx, &spg, &schema) != PATRA_OK) { return 0 - 1; }
+    var n = _ix_nnamed(schema);
+    pg_free(schema);
+    return n;
+}
+
+fn test_named_index() {
+    test_group("CREATE INDEX name adds an index beside the primary, and every write keeps it (1.17.0)");
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE c (scope STR, submitted INT, crew INT, note TEXT)");
+    assert_eq(patra_exec(db, "CREATE INDEX ON c (scope)"), PATRA_OK, "the primary on scope");
+    assert_eq(load32(_db_hdr(db) + HDR_VER), PATRA_VER, "premise: version 1 without a named index");
+    assert_eq(patra_exec(db, "CREATE INDEX c_sub ON c (submitted)"), PATRA_OK, "a named index on submitted");
+    assert_eq(_nx_named(db), 1, "one named index");
+    var vbuf = fl_alloc(PAGE_SIZE);
+    patra_hdr_read(_db_fd(db), vbuf);
+    assert_eq(load32(vbuf + HDR_VER), PATRA_VER_XIDX, "the file is version 2 on disk");
+    assert_eq(patra_hdr_verify(vbuf), PATRA_OK, "which this patra opens");
+    store32(vbuf + HDR_VER, PATRA_VER_XIDX + 1);
+    assert_eq(patra_hdr_verify(vbuf), PATRA_ERR_MAGIC, "a version it does not know is refused, as before");
+    fl_free(vbuf);
+    assert_eq(patra_exec(db, "CREATE INDEX c_sub ON c (submitted)"), PATRA_ERR_EXISTS, "the same name again: EXISTS");
+    assert_eq(patra_exec(db, "CREATE INDEX c_sub ON c (crew)"), PATRA_ERR_EXISTS, "on another column too");
+    assert_eq(patra_exec(db, "CREATE INDEX c_crew ON c (crew)"), PATRA_OK, "a second named index");
+    assert_eq(patra_exec(db, "CREATE INDEX c_note ON c (note)"), PATRA_ERR_TYPE, "none on a TEXT column");
+    assert_eq(patra_exec(db, "CREATE INDEX c_nope ON c (nope)"), PATRA_ERR_NOTFOUND, "none on an unknown column");
+    assert_eq(patra_exec(db, "CREATE INDEX index_name_of_thirty_two_bytes_x ON c (crew)"), PATRA_ERR_SYNTAX,
+      "a name over 31 bytes is a syntax error");
+    assert_eq(patra_exec(db, "CREATE INDEX a_name_of_thirty_one_bytes_long ON c (crew)"), PATRA_OK,
+      "31 bytes is accepted");
+    assert_eq(_nx_named(db), 3, "three named indexes");
+
+    # 300 rows over three scopes, 20 to a submitted value.
+    var ok = 1;
+    for (var i = 0; i < 300; i = i + 1) {
+        if (_nx_ins(db, i % 3, i / 20, i) != PATRA_OK) { ok = 0; }
+    }
+    assert_eq(ok, 1, "300 inserts");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "every index agrees with the rows after INSERT");
+    assert_eq(patra_exec(db, "UPDATE c SET submitted = 99, crew = 7 WHERE submitted = 3"), PATRA_OK, "UPDATE two indexed columns");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "after UPDATE");
+    assert_eq(patra_exec(db, "DELETE FROM c WHERE crew < 50"), PATRA_OK, "DELETE, compacting pages");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "after DELETE");
+    assert_eq(patra_exec(db, "VACUUM c"), PATRA_OK, "VACUUM");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "after VACUUM");
+    assert_eq(patra_exec(db, "ALTER TABLE c ADD COLUMN extra INT"), PATRA_OK, "ALTER ADD COLUMN");
+    assert_eq(_nx_named(db), 3, "keeps the named indexes");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "rebuilt over the new rows");
+    assert_eq(patra_exec(db, "ALTER TABLE c DROP COLUMN note"), PATRA_OK, "ALTER DROP COLUMN before an indexed one");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "the named indexes follow their columns");
+    assert_eq(patra_exec(db, "ALTER TABLE c DROP COLUMN crew"), PATRA_OK, "DROP COLUMN of an indexed column");
+    assert_eq(_nx_named(db), 1, "takes out its two named indexes");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "and the rest still agree");
+    assert_eq(patra_exec(db, "CREATE INDEX c_crew ON c (extra)"), PATRA_OK, "its name is free again");
+    patra_close(db);
+
+    db = patra_open(_tpath);
+    assert(db != 0, "the file reopens");
+    assert_eq(_nx_named(db), 2, "with its named indexes");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "in agreement with the rows");
+    # An unnamed CREATE INDEX still sets the primary, beside them.
+    assert_eq(patra_exec(db, "CREATE INDEX ON c (submitted)"), PATRA_OK, "the primary moves to submitted");
+    assert_eq(_nx_named(db), 2, "and the named indexes stay");
+    assert_eq(_sw_index_ok(db, "c", 1), 1, "all agree");
+    var pc = load64(_db_hdr(db) + HDR_PGCOUNT);
+    assert_eq(patra_exec(db, "DROP TABLE c"), PATRA_OK, "DROP TABLE");
+    assert_eq(_fl_disk_count(db), pc - 1, "gives every page back, the named trees' too");
+    patra_close(db);
+    cleanup();
+}
+
+# -- 1.17.0: ORDER BY an indexed INT column ... LIMIT walks the index ---------
+
+# "INSERT INTO ci VALUES ('s<k>', <sub>, <id>)"
+fn _ow_ins(db, k, sub, id): i64 {
+    var b = fl_alloc(128);
+    var p = _t_puts(b, "INSERT INTO ci VALUES ('s");
+    p = _t_putu(p, k);
+    p = _t_puts(p, "', ");
+    p = _t_putu(p, sub);
+    p = _t_puts(p, ", ");
+    p = _t_putu(p, id);
+    p = _t_puts(p, ")");
+    store8(p, 0);
+    var r = patra_exec(db, b);
+    fl_free(b);
+    return r;
+}
+
+# Do the first `n` rows of `full` (every column, in order) equal `lim`'s rows?
+fn _ow_same_prefix(full, lim, n): i64 {
+    if (full == 0) { return 0; }
+    if (lim == 0) { return 0; }
+    var want = patra_result_count(full);
+    if (want > n) { want = n; }
+    if (patra_result_count(lim) != want) { return 0; }
+    var nc = patra_result_cols(full);
+    for (var r = 0; r < want; r = r + 1) {
+        for (var c = 0; c < nc; c = c + 1) {
+            if (patra_result_col_type(full, c) == COL_INT) {
+                if (patra_result_get_int(full, r, c) != patra_result_get_int(lim, r, c)) { return 0; }
+            } else {
+                var a = patra_result_get_str(full, r, c);
+                var b = patra_result_get_str(lim, r, c);
+                if (strlen(a) != strlen(b)) { return 0; }
+                if (memeq(a, b, strlen(a)) == 0) { return 0; }
+            }
+        }
+    }
+    return 1;
+}
+
+# `q` + " LIMIT <n>" against `q` alone (sorted in full): 1 when they agree.
+fn _ow_check(db, q, n): i64 {
+    var b = fl_alloc(512);
+    var p = _t_puts(b, q);
+    p = _t_puts(p, " LIMIT ");
+    p = _t_putu(p, n);
+    store8(p, 0);
+    var full = patra_query(db, q);
+    var lim = patra_query(db, b);
+    var ok = _ow_same_prefix(full, lim, n);
+    if (full != 0) { patra_result_free(full); }
+    if (lim != 0) { patra_result_free(lim); }
+    fl_free(b);
+    return ok;
+}
+
+# Plan `q` as the query path would (its table is ci) and return what the
+# ordered walk does with it: the refs it takes, or -1 when it does not apply
+# or gave up.
+fn _ow_plan_n(db, q): i64 {
+    sql_tokenize(q);
+    if (sql_parse() != PATRA_OK) { return 0 - 2; }
+    var fd = _db_fd(db);
+    var hdr = _db_hdr(db);
+    _pc_refresh(fd, hdr);
+    var idx = 0;
+    var spg = 0;
+    var schema = 0;
+    if (_tbl_open(fd, hdr, "ci", 2, &idx, &spg, &schema) != PATRA_OK) { return 0 - 3; }
+    var ncols = _sch_ncols_clamped(schema);
+    var cell[8];
+    var n = _ord_plan(fd, hdr, schema, ncols, load64(_tbl_entry(hdr, idx) + TBL_NROWS),
+      row_compute_size(schema, ncols), &cell);
+    if (n >= 0) { _pt_free(load64(&cell)); }
+    pg_free(schema);
+    return n;
+}
+
+fn test_ordered_index_walk() {
+    test_group("ORDER BY an indexed INT column ... LIMIT walks the index and stops (1.17.0)");
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    # agnostic's listing table, cut down: the primary on scope, a named index
+    # on submitted. 3,000 rows: scope s0 holds 2,700 of them, s1 and s2 150
+    # each; submitted repeats in runs of three, so the limit falls in ties.
+    patra_exec(db, "CREATE TABLE ci (scope STR, submitted INT, crew INT)");
+    patra_exec(db, "CREATE INDEX ON ci (scope)");
+    patra_exec(db, "CREATE INDEX ci_sub ON ci (submitted)");
+    patra_begin(db);
+    for (var i = 0; i < 3000; i = i + 1) {
+        var k = 0;
+        if (i % 20 == 7) { k = 1; }
+        if (i % 20 == 13) { k = 2; }
+        _ow_ins(db, k, (i * 7919) % 1000, i);
+    }
+    patra_commit(db);
+
+    var q0 = "SELECT * FROM ci WHERE scope = 's0' ORDER BY submitted DESC, crew DESC";
+    var w = _ow_plan_n(db, "SELECT * FROM ci WHERE scope = 's0' ORDER BY submitted DESC, crew DESC LIMIT 51");
+    assert(w >= 51, "the listing takes the ordered walk");
+    assert_lt(w, 80, "and reads about 51 rows of the 2,700, not all of them");
+    assert_eq(_ow_check(db, q0, 51), 1, "the 51 newest of scope s0, as a full sort gives them");
+    assert_eq(_ow_check(db, q0, 1), 1, "LIMIT 1");
+    assert_eq(_ow_check(db, q0, 3000), 1, "a limit past every row");
+    assert_eq(_ow_check(db, "SELECT * FROM ci WHERE scope = 's0' ORDER BY submitted, crew", 40), 1, "ascending");
+    assert_eq(_ow_check(db, "SELECT * FROM ci ORDER BY submitted DESC, crew", 25), 1, "no WHERE");
+    assert_eq(_ow_check(db, "SELECT * FROM ci WHERE scope = 's1' OR scope = 's2' ORDER BY submitted DESC, crew DESC", 30), 1,
+      "an OR WHERE");
+    assert_eq(_ow_check(db, "SELECT crew, submitted FROM ci WHERE crew > 1500 ORDER BY submitted DESC, crew", 33), 1,
+      "a projection and a range on another column");
+    # s1 has 150 rows: its equality lookup stays the plan.
+    assert_eq(_ow_check(db, "SELECT * FROM ci WHERE scope = 's1' ORDER BY submitted DESC, crew DESC", 10), 1,
+      "a scope the lookup narrows");
+    assert_eq(_ow_plan_n(db, "SELECT * FROM ci WHERE scope = 's0' ORDER BY submitted DESC, crew DESC"), 0 - 1,
+      "no LIMIT: no walk");
+    assert_eq(_ow_plan_n(db, "SELECT * FROM ci ORDER BY scope LIMIT 5"), 0 - 1, "a STR index is not walked");
+    var rs = patra_query(db, "SELECT * FROM ci WHERE scope = 's0' ORDER BY submitted DESC LIMIT 0");
+    assert_eq(patra_result_count(rs), 0, "LIMIT 0 is no rows");
+    patra_result_free(rs);
+    # A WHERE nothing matches gives up within half a scan and scans.
+    assert_eq(_ow_plan_n(db, "SELECT * FROM ci WHERE crew = 999999 ORDER BY submitted DESC LIMIT 5"), 0 - 1,
+      "a walk that finds nothing gives up");
+    assert_eq(_ow_check(db, "SELECT * FROM ci WHERE crew = 999999 ORDER BY submitted DESC", 5), 1, "and the scan answers");
+    # Deleted rows leave tombstones in the index, which the walk skips.
+    patra_exec(db, "DELETE FROM ci WHERE submitted > 990");
+    assert_eq(_ow_check(db, q0, 51), 1, "after a DELETE");
+    patra_exec(db, "UPDATE ci SET submitted = 5000 WHERE crew < 10");
+    assert_eq(_ow_check(db, q0, 51), 1, "after an UPDATE of the walked column");
+    assert_eq(_sw_index_ok(db, "ci", 2), 1, "every index agrees with the rows");
+    patra_close(db);
+    cleanup();
+}
+
+# -- 1.17.0 review: the walk checks its keys; version 2 lands first --------
+
+# The named-index count and HDR_VER as they stand ON DISK for table `name`.
+fn _vx_disk(path, name, nlen, out): i64 {
+    var db = patra_open(path);
+    if (db == 0) { return 0; }
+    var idx = 0;
+    var spg = 0;
+    var schema = 0;
+    store64(out, load32(_db_hdr(db) + HDR_VER));
+    store64(out + 8, 0 - 1);
+    if (_tbl_open(_db_fd(db), _db_hdr(db), name, nlen, &idx, &spg, &schema) == PATRA_OK) {
+        store64(out + 8, _ix_nnamed(schema));
+        pg_free(schema);
+    }
+    patra_close(db);
+    return 1;
+}
+
+fn test_walk_checks_keys_and_version_first() {
+    test_group("the ordered walk checks its keys; version 2 is on disk before a named index (1.17.0)");
+    cleanup();
+    xunlink(_wpath());
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE w (id INT, c INT)");
+    patra_exec(db, "CREATE INDEX w_c ON w (c)");
+    var q = fl_alloc(128);
+    for (var i = 1; i <= 100; i = i + 1) {
+        var p = _t_puts(q, "INSERT INTO w VALUES (");
+        p = _t_putu(p, i);
+        p = _t_puts(p, ", ");
+        p = _t_putu(p, i);
+        p = _t_puts(p, ")");
+        store8(p, 0);
+        patra_exec(db, q);
+    }
+    fl_free(q);
+    # What an autocommit UPDATE whose page write failed after its index changes
+    # leaves: the row filed under c = 100 holds c = 1 on disk.
+    var fd = _db_fd(db);
+    var hdr = _db_hdr(db);
+    var widx = tbl_find(hdr, "w", 1);
+    var pg = load64(_tbl_entry(hdr, widx) + TBL_ROOT);
+    var buf = fl_alloc(PAGE_SIZE);
+    var hit = 0;
+    var hops = 0;
+    while (pg != 0) {
+        page_read(fd, pg, buf);
+        var nr = load64(buf + DP_NROWS);
+        for (var r = 0; r < nr; r = r + 1) {
+            if (load64(buf + DP_DATA + r * 16 + 8) == 100) {
+                store64(buf + DP_DATA + r * 16 + 8, 1);
+                page_write(fd, pg, buf);
+                hit = 1;
+            }
+        }
+        pg = load64(buf + DP_NEXT);
+        hops = hops + 1;
+        if (hops > 1000) { pg = 0; }
+    }
+    fl_free(buf);
+    assert_eq(hit, 1, "premise: the row filed under 100 now holds 1");
+    var rs = patra_query(db, "SELECT id, c FROM w ORDER BY c DESC, id LIMIT 1");
+    assert_eq(patra_result_count(rs), 1, "one row");
+    assert_eq(patra_result_get_int(rs, 0, 1), 99, "the walk did not take the stale entry: c = 99, as a scan answers");
+    patra_result_free(rs);
+    patra_close(db);
+
+    # Fail each page write of a CREATE INDEX name in turn: whatever reaches the
+    # disk, a schema page naming the index never sits under a version-1 header.
+    var bad = 0;
+    var vx[16];
+    for (var k = 0; k < 12; k = k + 1) {
+        cleanup();
+        xunlink(_wpath());
+        var d2 = patra_open(_tpath);
+        patra_exec(d2, "CREATE TABLE v (id INT, c INT)");
+        patra_exec(d2, "INSERT INTO v VALUES (1, 1)");
+        _pt_write_fail_hits = 0;
+        _pt_write_fail_fd = _db_fd(d2);
+        _pt_write_fail_skip = k;
+        _pt_write_fail_once = 0;
+        _pt_write_fail_on = 1;
+        var cr = patra_exec(d2, "CREATE INDEX v_c ON v (c)");
+        _pt_write_fail_on = 0;
+        var fired = _pt_write_fail_hits;
+        patra_close(d2);
+        if (fired != 0) { if (cr == PATRA_OK) { bad = bad + 1; } }
+        if (_vx_disk(_tpath, "v", 1, &vx) == 0) { bad = bad + 100; }
+        if (load64(&vx + 8) > 0) {
+            if (load64(&vx) != PATRA_VER_XIDX) { bad = bad + 1000; }
+        }
+    }
+    assert_eq(bad, 0, "every failure point: no version-1 file names a named index, and no failure reads as success");
+
+    # The order itself: the schema page is the statement's last page write.
+    # Fail exactly that one, and version 2 must already be on disk — written
+    # after it, a failed header write left a version-1 file naming the index.
+    cleanup();
+    xunlink(_wpath());
+    var d3 = patra_open(_tpath);
+    patra_exec(d3, "CREATE TABLE v (id INT, c INT)");
+    patra_exec(d3, "INSERT INTO v VALUES (1, 1)");
+    patra_close(d3);
+    var tpl = fl_alloc(65536);
+    var tlen = file_read_all(_tpath, tpl, 65536);
+    d3 = patra_open(_tpath);
+    _pt_write_fail_fd = _db_fd(d3);
+    _pt_write_fail_skip = 1000;
+    _pt_write_fail_once = 0;
+    _pt_write_fail_on = 1;
+    patra_exec(d3, "CREATE INDEX v_c ON v (c)");
+    var nw = 1000 - _pt_write_fail_skip;
+    _pt_write_fail_on = 0;
+    patra_close(d3);
+    assert(nw >= 2, "premise: the build and the schema page are page writes");
+    cleanup();
+    file_write_all(_tpath, tpl, tlen);
+    d3 = patra_open(_tpath);
+    _pt_write_fail_hits = 0;
+    _pt_write_fail_fd = _db_fd(d3);
+    _pt_write_fail_skip = nw - 1;
+    _pt_write_fail_once = 1;
+    _pt_write_fail_on = 1;
+    var cr3 = patra_exec(d3, "CREATE INDEX v_c ON v (c)");
+    _pt_write_fail_on = 0;
+    _pt_write_fail_once = 0;
+    assert_eq(_pt_write_fail_hits, 1, "premise: the schema page's write failed");
+    assert(cr3 != PATRA_OK, "the CREATE INDEX reports it");
+    var hb = fl_alloc(PAGE_SIZE);
+    patra_hdr_read(_db_fd(d3), hb);
+    assert_eq(load32(hb + HDR_VER), PATRA_VER_XIDX, "version 2 was on disk before the schema page was written");
+    fl_free(hb);
+    patra_close(d3);
+    fl_free(tpl);
+    cleanup();
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -10261,6 +11305,16 @@ fn main() {
     test_stdlib_seed_and_sync();
     test_time_mix_fallback();
     test_open_flags();
+    # 1.17.0
+    test_descriptors_close_on_exec();
+    test_files_created_owner_only();
+    test_open_close_keeps_nothing();
+    test_statements_report_failed_writes();
+    test_before_image_read_failure_refused();
+    test_overlong_str_literal_refused();
+    test_named_index();
+    test_ordered_index_walk();
+    test_walk_checks_keys_and_version_first();
     # v1.11.0 thread-safety (P1)
     test_concurrency();
     test_read_concurrency();

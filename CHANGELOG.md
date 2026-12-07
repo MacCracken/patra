@@ -5,6 +5,218 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0] - 2026-12-07 — every open issue closed: named indexes and an ordered index walk, failed page writes reported, private files, cyrius 6.7.18
+
+Minor release: the cyrius **6.7.18** pin, and all seven open consumer-filed issues — two from sit
+1.12.2, one from majra 2.12.3, four from agnostic. One of them needed a feature (a second index on a
+table, which agnostic's newest-first listing could not be served without); the rest are defects. Each
+fix landed with a regression test that fails without it, and every fix was mutation-verified.
+
+Gates: **2,224 assertions** (was 2,075) · `patra_uninit.tcyr` **24 / 24** (was 18) · raw-include 6 / 6 · 8 / 8
+fuzz (`fuzz_sql` and `fuzz_stmtseq` gain the named form and the ordered walk) · **46** benchmarks
+(was 43) · libro 15/15 · vidya 19/19 · fmt + lint 0-warn · no raw syscalls or numeric open flags · no
+bare `/tmp` literal · `dist/` in sync, sidecar 14 == 14 declared · vet 0 untrusted / deny 0 violations. The
+library cross-builds clean for aarch64, agnos, Windows and both macOS targets, and the suite built for Windows
+passes **2,108 / 2,108 under wine**, the no-`patra_init` test 24 / 24 (its Linux-only rows compile out). On aarch64 under `qemu-aarch64`: 2,224 / 2,224, `patra_uninit` 24 / 24, 8 / 8 fuzz, 3 / 3 programs.
+
+**Toolchain: cyrius 6.7.10 → 6.7.18.** `lib/` re-synced (`cyrius deps`: 23 of the 32 locked files
+changed; `deps --verify` 32 / 32), sakshi 2.5.9 → **2.5.10**. On its own the bump is source-change-free
+and green — 1.16.6's 2,075 / 2,075, 8 / 8 fuzz, libro and vidya, run before any fix — and it makes the
+demo **64,104 B smaller** DCE-on (272,008 → 207,904; DCE-off 411,272 → 351,264). This release's code
+adds 24,864 DCE-on and 20,768 DCE-off: **232,768 B** DCE-on / **372,032 B** DCE-off (DCE-on, the text crossed a 4 KB
+boundary and moved the RW segment out one page — `readelf -l`).
+
+### Breaking
+
+- **A new database is created `0600`** (it was `0644`). A consumer that shares a database file with
+  other users must now `chmod` it after the first `patra_open`; its WAL follows (below). An existing
+  file keeps its mode.
+- **A `STR` literal over 255 bytes compared with a `STR` column is refused**: `UPDATE` / `DELETE`
+  return `PATRA_ERR_ROWSZ`, a `SELECT` fails (0). It used to be compared as its 255-byte prefix; `=`
+  matched nothing, `<` / `>` answered for the longer literal. `LIKE` is unchanged.
+- **A file in which a named index has been created is header version 2**, and patra before 1.17.0
+  refuses it ("invalid magic"). Only `CREATE INDEX name ON …` writes version 2, and nothing writes 1
+  back — dropping the indexed table or column leaves the file version 2. A file no named index was ever
+  created in stays version 1 and opens in 1.16.x.
+
+- **Rows equal on every `ORDER BY` column can come back in a different order under `LIMIT`.** When
+  the first `ORDER BY` column is an indexed `INT` column — the auto-index on a table's first `INT`
+  column counts — `ORDER BY … LIMIT n` now walks that index (*Added*), and rows tied on every ORDER BY
+  column reach the stable sort in index order (newest-first among duplicates) where a scan gave them
+  oldest-first; the plan can also differ between two runs of one query. Order among full ties was never
+  specified. Every consumer query in the tree that sorts with a LIMIT ends its ORDER BY with a unique
+  column.
+
+**Migration:** end an `ORDER BY … LIMIT` with a unique column where the order of ties matters; chmod a database meant to be shared; validate a STR value's length before querying
+with it (or read `PATRA_ERR_ROWSZ` / a failed query as "no such value"); do not create a named index
+in a file an older patra must still open. Unnamed `CREATE INDEX`, `INSERT OR IGNORE` and every other
+statement keep their meaning.
+
+### Added
+
+- **Named indexes — `CREATE INDEX name ON t (col)`** ([issue 2026-11-06](docs/development/issues/archive/2026-11-06-agnostic-listing-newest-rows-reads-every-row.md),
+  agnostic, *Medium*; [ADR-0006](docs/adr/0006-named-indexes-beside-the-primary.md)). A table had one
+  index, so agnostic's crew listing — `WHERE scope = ? ORDER BY submitted DESC, crew_id DESC LIMIT n`,
+  with the index on `scope` — read and sorted the whole scope on every page (55–64 ms at 10,000 rows,
+  under the store lock every other reader waits on). The unnamed `CREATE INDEX ON t (col)` keeps its
+  meaning: it sets the table's **primary** index, which the first-INT-column auto-index also sets, a
+  second unnamed one replaces, and OR IGNORE probes — sit's object dedup depends on exactly that, so
+  making it add would have broken sit. The standard named form **adds** an index beside it: up to
+  seven a table, names unique within the table (31 bytes), on an `INT` or `STR` column; a live name
+  again is `PATRA_ERR_EXISTS` without a rebuild (so it can be issued on every start), an eighth
+  `PATRA_ERR_FULL`. Every write maintains every index: INSERT and `patra_insert_row` (a named index
+  that refuses the row takes back the entries the others made, and the row goes, as for the
+  primary), UPDATE (every changed key goes in before any old one comes out; a refusal takes the new
+  ones back and restores the row), DELETE (tombstone and repoint), ALTER ADD / DROP COLUMN (rebuilt
+  over the new rows; dropping an indexed column takes its named indexes out; one that cannot be rebuilt
+  keeps its entry, unused, and `CREATE INDEX` of its name builds it again), DROP TABLE and VACUUM. A
+  `WHERE` lookup uses a named index when the primary does not serve it. Entries live in a range of
+  the schema page nothing used (3592–3935), zero on every schema page ever written, so an older table
+  reads as having none. The version-2 header is committed (and synced, BATCH mode too) **before** the
+  schema page names the index, so no failure or crash leaves a version-1 file holding one — the first
+  cut wrote it after, which the release review caught. A file stays version 2 after its named indexes
+  are dropped.
+- **Ordered index walk for `ORDER BY … LIMIT`** (`_ord_plan`, `src/lib.cyr`). When the first `ORDER
+  BY` column is an indexed `INT` column (primary or named) and the query has a `LIMIT n`, the index is
+  walked in the ORDER BY's direction, each row tested against the WHERE, until `n` rows matched and
+  the key moves past the last match's — rows tied with it are taken too, so the sort over every
+  ORDER BY column and the LIMIT that follow give exactly what sorting all matches would. It is planned
+  only when the equality / range lookup declines — no condition on an indexed column, 1,024 refs or
+  more, or 128 or more covering half the table — so a lookup that narrows the rows is kept; and it
+  gives up — the query scans — after reading half the pages a scan would plus 32, index nodes
+  included, so a WHERE the walked rows rarely match costs at most about half a scan more. agnostic adds `CREATE INDEX <name> ON
+  agnostic_crew_index (submitted)` and keeps its scope index. The walk trusts nothing it can check:
+  a row whose column does not hold the key its entry is filed under — an autocommit UPDATE or DELETE
+  whose page write failed after its index changes — makes it give up for the scan (found by the
+  release review; `test_walk_checks_keys_and_version_first`, 8, also asserts the version order below —
+  mutation-verified both ways). **Not done:** the top-k heap the filing mentions — after the walk the sort is over
+  about `n` rows.
+- **Test-only read and write fault seams** (`_pt_read_fail_*`, `_pt_write_fail_*`, `src/file.cyr`;
+  [architecture note 004](docs/architecture/004-test-fault-seams.md)) behind the WAL's before-image
+  read and `page_write`'s write, the twins of the sync and allocation seams.
+
+### Fixed
+
+- **A failed before-image read was logged as a zero page** ([issue 2026-10-31](docs/development/issues/archive/2026-10-31-wal-before-image-read-error-logged-as-zeros.md),
+  majra 2.12.3, *Medium*). `_wal_log_page_inner` folded `nr < 0` into the past-end-of-file case, so a
+  page whose read failed (EIO; EFAULT from qemu-user's `page_check_range` race, where majra found it by
+  reading the fold) was logged as zeros with a valid hash, and a rollback or crash recovery wrote zeros
+  over the live page — over the header, a file that would not open. A failed read now returns
+  `PATRA_ERR_IO`: the transaction is marked, the page is not modified, COMMIT rolls back. A short read
+  is still a page past the old end of file and logs zeros. **Test:** `test_before_image_read_failure_refused`
+  (22): the data page's read failing leaves the file byte-for-byte unchanged; COMMIT after it is
+  `PATRA_ERR_IO` with the file as before BEGIN; the header's read failing, then a rollback or a crash
+  (a forked child exiting mid-transaction, the next open replaying its WAL), leaves a file that opens
+  with its rows; a transaction that grew the file still rolls back. Mutation: the old line back fails
+  17 rows.
+- **An INSERT whose page write failed reported success — and about twenty other callers discarded
+  `page_write`'s result too** ([issue 2026-11-05](docs/development/issues/archive/2026-11-05-agnostic-insert-ignores-page-write-result.md),
+  agnostic, *Medium*). `tbl_insert` discarded all three results, so a full disk or an I/O error lost a
+  row the caller was told was stored, and `_exec_insert` committed a header counting it and indexed a
+  ref to a slot that held nothing (agnostic's audit trail then read as altered at the next start). As
+  asked, every caller was checked:
+  - **No write statement reports success over a failed page write.** `page_write` records the
+    statement's first failure in a per-thread slot (`_pt_wfail_*`; ADR-0005 — no process global on a
+    writer path); `_stmt_tx_mark` clears it and `_stmt_tx_check` turns a `PATRA_OK` over one into the
+    error, in all six write entry points. Inside a transaction that marks it for COMMIT to roll back.
+  - **Where a failed write left damage, the order is fixed:** `tbl_insert` writes a new tail page
+    *before* linking it (the old order, failing in between, left the chain naming a free-list node,
+    which every scan read as a data page — its `FP_NEXT` as a row count); both B-tree splits write the
+    new right half before truncating the old node (a failed second write left a leaf cut to 32 keys, or
+    a parent to 31, with the rest in no node); `tbl_delete` frees an emptied page only after its
+    predecessor is relinked; `tbl_update` and `tbl_delete` free a row's old TEXT / BYTES chains only
+    after the page that stops naming them is written, and UPDATE gives the new ones back if that write
+    fails (they were freed first, so a failed write left rows naming free-list nodes, reused by the
+    next allocation once autocommit committed the header); ALTER ADD / DROP COLUMN write the new data
+    root and the new schema before freeing anything (a failed root write re-inserted every row onto a
+    free-list node; a failed last write — the schema — left every rebuilt row in a layout the schema did
+    not describe, the whole table garbage); CREATE TABLE gives its pages back; an abandoned index tree
+    is freed only once the schema stops naming it.
+  - **A failure that left the in-memory free list moved commits the header** (`_db_hdr_commit_moved`)
+    in INSERT, `patra_insert_row`, CREATE TABLE and ALTER's early aborts, which otherwise give their
+    pages back and return: while writes fail, giving back fails too.
+  **Test:** `test_statements_report_failed_writes` (12) fails every page write of the twelve statement
+  scenarios of the allocation sweep — one forked child per write, from the k-th on and only the k-th,
+  in autocommit and in a transaction. A statement whose write failed must fail; in a transaction
+  COMMIT must refuse and leave the database exactly as before BEGIN, every table reading whole; outside
+  one the file must reopen with a well-formed free list and every TEXT / BYTES value readable. With only
+  `tbl_insert` fixed, **1,727 children** failed: unreported failures in every write path, COMMITs that
+  succeeded over one (CREATE TABLE), on-disk free lists naming written pages (INSERT), and unreadable
+  TEXT (UPDATE, ALTER). After: none. The allocation sweep still passes over the reworked failure paths.
+  Mutation-verified one fix at a time against the sweep: the tail page linked before it is written (a
+  chain naming a free-list node), UPDATE's old chains freed before the page write (33 children),
+  DELETE's chains freed although the write failed (3), ALTER's schema written only at the end (184), and
+  the statement-level record removed (312 unreported failures). The release review then found the
+  record's first cut cleared it before checking for a 0 handle, so a write call on the 0 handle a
+  process without `patra_init` gets from `patra_open` died with SIGSEGV instead of answering
+  `PATRA_ERR_IO`; fixed, and `patra_uninit.tcyr` now calls all six write entry points that way
+  (crashed before the fix, 24 / 24 after).
+  Outside a transaction a write failing part-way through a multi-page statement is still not undone
+  (there is no journal) — it is reported, and leaves a consistent free list and readable values.
+- **An over-length STR query literal was cut to its prefix** ([issue 2026-11-05](docs/development/issues/archive/2026-11-05-agnostic-over-length-query-literal-clamped.md),
+  agnostic, *Low*). See *Breaking*. Reading the paths found where the clamp gave a **wrong answer**:
+  `patra_insert_row_or_ignore` laid an over-length STR key into its probe cut to 255 bytes, so a
+  stored row equal to the prefix matched and the call answered `PATRA_OK` as a duplicate where
+  `patra_insert_row` answered `PATRA_ERR_ROWSZ`. Both now refuse it before the probe, as SQL `INSERT`
+  refuses it before its own. **Test:** `test_overlong_str_literal_refused` (15); mutation: the WHERE
+  check removed fails 6 rows, the insert_row check removed returns the old `PATRA_OK`.
+- **`patra_open` kept its WAL path on the bump heap** ([issue 2026-10-20](docs/development/issues/archive/2026-10-20-patra-open-keeps-its-wal-path.md),
+  sit 1.12.2, *Low*; the 2026-08-18 review's S3). Each open kept the path plus 5 bytes for the life of
+  the process — unbounded in sit's store-cycling server. It is `_pt_alloc`'d, and freed by
+  `patra_close` and by every failed open. **Test:** `test_open_close_keeps_nothing` (14): 100 rounds of
+  open + close keep 0 bump bytes (11,200 before) and carve nothing from the freelist's arena, and 100
+  opens refused for a corrupt header carve nothing either. Mutation-verified three ways.
+
+### Security
+
+- **Database and WAL files were created `0644`** ([issue 2026-11-05](docs/development/issues/archive/2026-11-05-agnostic-files-created-world-readable.md),
+  agnostic 0.2.2's audit, *Low*) — readable by every user on the host; agnostic keeps Argon2 hashes in
+  one. A new database is `0600`. A WAL is created `0600` and then, on Linux, given exactly its
+  database's permission bits before a byte is written (`_pt_match_mode`: `fstat` + `fchmod`), so it is
+  readable by exactly who can read the database — a group-shared database keeps a WAL its group can
+  recover — and `0600` elsewhere or if either call fails. `jsonl_open` keeps `0644`: a JSONL file is an
+  export its caller names. **Test:** `test_files_created_owner_only` (9, Linux); mutation-verified.
+- **patra's descriptors were not close-on-exec** ([issue 2026-10-20](docs/development/issues/archive/2026-10-20-patra-descriptors-not-close-on-exec.md),
+  sit 1.12.2, *Low*). A program the host ran — sit's `ssh` transport and `owl` — held the database, and
+  its WAL, open read-write for as long as it ran. Every open passes `_pt_cloexec()`: the stdlib's
+  `O_CLOEXEC` on Linux and macOS, 0 on Windows (handles are not inherited) and agnos (no such bit).
+  **Test:** `test_descriptors_close_on_exec` (11, Linux): an exec'd `/bin/sh` holds neither the database
+  nor the WAL, with the premise checked that it does see an inherited descriptor; mutation: 5 rows fail.
+
+### Found by the release review — pre-existing, not fixed
+
+- **Read-modify-write paths discard `page_read`'s result** (*Medium*): `tbl_insert`'s tail read and
+  tail walk, `tbl_update`'s and `tbl_delete`'s page reads and DELETE's relink read, `tbl_drop`'s chain
+  walk, `_bt_push_up`'s parent read and `_bt_leaf_compact`. `page_read` leaves the buffer as it was
+  on a failed read, and `pg_alloc` recycles slab buffers without zeroing, so a read that fails (EIO;
+  qemu-user's EFAULT — the trigger of majra's before-image filing) leaves another page's bytes in the
+  buffer, which the statement then modifies and writes over a live page, or follows as a `DP_NEXT`
+  (DROP can free another table's pages). The statement answers `PATRA_OK`: 1.17.0's rule covers failed
+  writes, not failed reads. Fix: `page_read_checked` and fail the statement, with a page-read seam and a
+  sweep like the write sweep. Recorded in the roadmap.
+
+### Performance
+
+Instructions retired per operation (`perf_event_open`, user space; the machine was at load 25–30
+from other sessions, so wall-clock rows below are inflated several-fold against `BENCHMARKS.md` and
+are read as ratios only). 1.16.6 → 1.17.0, both built by cyrius 6.7.18:
+
+| Operation | 1.16.6 | 1.17.0 | Δ |
+|---|---:|---:|---:|
+| prepared INSERT, autocommit | 101,367 | 101,930 | +563 (+0.56 %) |
+| prepared INSERT, in a transaction | 137,979 | 138,529 | +550 (+0.40 %) |
+| prepared point SELECT | 79,970 | 80,367 | +397 (+0.50 %) |
+| prepared point UPDATE (scans 3,000 rows) | 2,398,540 | 2,400,819 | +2,279 (+0.10 %) |
+| agnostic's listing, 10,000 rows, index on scope | — | 1,045,501,307 | the 1.16.6 path |
+| the same with a named index on `submitted` | — | **3,412,559** | **306× fewer** |
+
+A named `INT` index costs 15,804 instructions per INSERT (117,734 with one). The first cut of the
+split reorder cost 3,400 per INSERT: rebuilding the left half after a second `memset` of the page —
+the stdlib `memset` is a byte loop — so the left half is now laid over the right in the zeroed buffer
+(the roadmap records the `memset` cost, not filed). New benchmarks: `insert_1k_named_idx`,
+`listing_10k_limit51_scope_idx` (262 ms under that load) and `listing_10k_limit51_named_idx`
+(**1.39 ms**, min 0.67 ms).
+
 ## [1.16.6] - 2026-10-19 — a negative BYTES / TEXT length: `patra_insert_row` and `patra_bind_text` refuse it, and a stored one reads as length -1, `PATRA_ERR_PAGE`
 
 Patch release: cyrius issue `2026-10-18-patra-negative-bytes-ref-length-answered-raw` (cyrius

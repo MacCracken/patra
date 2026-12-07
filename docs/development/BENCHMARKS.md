@@ -11,10 +11,28 @@ Benches under `/tmp` (tmpfs, fdatasync is a no-op) are noted explicitly.
 The group-commit comparison uses a real-disk path (`./bench_groupcommit.patra`,
 btrfs/NVMe under the repo) to avoid hiding the win.
 
-> **Currency note (updated 2026-10-14, v1.16.2).** The bulk of this table is
-> still the v1.9.5 / cyrius 6.0.1 baseline. Patra is now at **v1.16.2** (cyrius
-> pin **6.7.10**) and the suite stands at **43 benchmarks** (`insert_2k_in_txn`
-> added at v1.14.0; `select_point_10k` and `update_point_10k` at v1.16.0).
+> **Currency note (updated 2026-12-07, v1.17.0).** The bulk of this table is
+> still the v1.9.5 / cyrius 6.0.1 baseline. Patra is now at **v1.17.0** (cyrius
+> pin **6.7.18**) and the suite stands at **46 benchmarks** (`insert_2k_in_txn`
+> added at v1.14.0; `select_point_10k` and `update_point_10k` at v1.16.0;
+> `insert_1k_named_idx`, `listing_10k_limit51_scope_idx` and
+> `listing_10k_limit51_named_idx` at v1.17.0).
+>
+> - **v1.17.0: flat by instruction count; agnostic's listing 306×.** The host sat
+>   at load 25–30 (other sessions) for the whole cut, which inflated every
+>   wall-clock row three- to five-fold against the table below, so the A/B is by
+>   instructions retired (`perf_event_open`, user space), 1.16.6 against 1.17.0,
+>   both built by cyrius 6.7.18: prepared INSERT +563 per statement (+0.56 %), in
+>   a transaction +550 (+0.40 %), point SELECT +397 (+0.50 %), point UPDATE over
+>   3,000 rows +2,279 (+0.10 %). A named `INT` index costs 15,804 per INSERT
+>   (101,930 → 117,734). agnostic's listing — the newest 51 of a 10,000-row scope,
+>   eleven columns, ordered by `submitted DESC, crew_id DESC` — costs
+>   **1,045,501,307** instructions with its scope index alone and **3,412,559** with
+>   a named index on `submitted`, which the query walks and stops (**306×**); wall
+>   clock under that load 262 ms → 1.39 ms (min 0.67 ms). The pin move alone made
+>   the demo binary 64,104 B smaller (DCE-on). The first cut of the B-tree split
+>   reorder cost 3,400 instructions per INSERT — a second 4 KB `memset`, a byte
+>   loop in the stdlib — and was rebuilt without it before release.
 >
 > - **v1.16.2: flat, and `insert_2k_in_txn` is bimodal on this disk.** Six
 >   interleaved runs each of 1.16.1 and 1.16.2 from a real-disk directory,

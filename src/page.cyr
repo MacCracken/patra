@@ -34,6 +34,25 @@ fn page_read_checked(fd, hdr, num, buf): i64 {
     return page_read(fd, num, buf);
 }
 
+# The first page write of the running statement that failed (1.17.0), or 0.
+# A statement must not report success over a write that did not happen, and
+# page_write's result was discarded at about twenty call sites (tbl_insert's
+# three among them: a row lost to a full disk was reported stored — issue
+# 2026-11-05, from agnostic). The sites where a failed write leaves damage
+# check it and act; this records every failure, so the statement entry points
+# (lib.cyr _stmt_tx_mark / _stmt_tx_check) turn a PATRA_OK over one into the
+# error. Inside a transaction that marks it, and COMMIT rolls it back.
+fn _pt_wfail_get(): i64 {
+    if (TLS_WFAIL < 0) { _patra_tls_ensure(); }
+    return thread_local_get(TLS_WFAIL);
+}
+
+fn _pt_wfail_set(v): i64 {
+    if (TLS_WFAIL < 0) { _patra_tls_ensure(); }
+    thread_local_set(TLS_WFAIL, v);
+    return 0;
+}
+
 # Write a page from buffer to file (WAL-logged). P2 Variant I (invalidate-on-
 # write): evict the page from the shared cache BEFORE touching disk, so the
 # cache is coherent-by-construction with whatever ends up there (committed,
@@ -47,10 +66,15 @@ fn page_write(fd, num, buf): i64 {
     # modify the page — a page rollback cannot restore is worse than a lost
     # write. (audit 2026-08-18 S1-1, S1-3)
     var wl = wal_log_page(fd, num);
-    if (wl != PATRA_OK) { return wl; }
-    if (_pt_seek(fd, page_offset(num)) < 0) { return PATRA_ERR_IO; }
-    if (sys_write(fd, buf, PAGE_SIZE) != PAGE_SIZE) { return PATRA_ERR_IO; }
-    return PATRA_OK;
+    if (wl == PATRA_OK) {
+        if (_pt_seek(fd, page_offset(num)) < 0) { wl = PATRA_ERR_IO; }
+        # _pt_write: sys_write behind the test-only write seam (file.cyr, 1.17.0).
+        elif (_pt_write(fd, buf, PAGE_SIZE) != PAGE_SIZE) { wl = PATRA_ERR_IO; }
+    }
+    if (wl != PATRA_OK) {
+        if (_pt_wfail_get() == 0) { _pt_wfail_set(wl); }
+    }
+    return wl;
 }
 
 # Allocate a new page (from free list or extend file)

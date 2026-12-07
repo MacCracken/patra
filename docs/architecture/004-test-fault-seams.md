@@ -94,3 +94,36 @@ The failure paths they reach cannot be reached any other way:
   patra issues on Linux, macOS, agnos and Windows alike, because every sync
   goes through that one function (CI enforces "no raw syscalls"). Moving it to
   a caller would leave the others untested.
+
+## 1.17.0: a read seam and a write seam
+
+```cyrius
+var _pt_read_fail_on = 0;   var _pt_write_fail_on = 0;     # 1 = arm
+var _pt_read_fail_fd = 0;   var _pt_write_fail_fd = 0;     # the fd that fails
+var _pt_read_fail_skip = 0; var _pt_write_fail_skip = 0;   # calls on it allowed first
+var _pt_read_fail_once = 0; var _pt_write_fail_once = 0;   # 1 = fail one, then disarm
+var _pt_read_fail_hits = 0; var _pt_write_fail_hits = 0;   # failures made
+```
+
+`_pt_read` / `_pt_write` (`src/file.cyr`) are `sys_read` / `sys_write` behind
+them, returning `-5` (EIO) for the chosen fd once the skip count has run down.
+**Only two call sites go through them**, the two whose failure paths were
+unreachable: the WAL's before-image read (`_wal_log_page_inner` — a failed read
+was logged as a zero page; issue `2026-10-31`) and `page_write`'s write (about
+twenty callers discarded its result; issue `2026-11-05`). So the skip count
+counts *before-image reads* and *page writes* of the fd, not every read or write
+of it: header writes, the WAL's own I/O and the raw writes of rollback and
+recovery are not seen, and keep working while the seam is armed — which is what
+lets a sweep check that a COMMIT over a failed page write rolls back.
+
+`test_statements_report_failed_writes` sweeps the write seam the way the
+allocation sweep sweeps `_pt_alloc`: the same twelve statement scenarios and
+template database, one forked child per k, failing from the k-th page write on
+and only the k-th, in autocommit and in a transaction. A failed write must make
+its statement fail (`_sw_err`, the first non-OK result `_sw_act` saw); in a
+transaction COMMIT must refuse and leave the file exactly as before `BEGIN`
+(`_sw_check`); outside one — no undo — the file must reopen, its free list hold
+only free pages, and every TEXT / BYTES value read. The rules above apply to
+both seams: never armed outside `tests/`, not thread-safe, and the check stays
+inside the function every caller goes through.
+

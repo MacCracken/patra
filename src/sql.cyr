@@ -995,12 +995,22 @@ fn _parse_delete(): i64 {
 }
 
 fn _parse_create_index(): i64 {
-    # CREATE INDEX ON table (col)
+    # CREATE INDEX ON table (col)          — the table's primary index
+    # CREATE INDEX name ON table (col)     — a named index beside it (1.17.0)
+    # The name goes in item slot 1 (PR_ITEMS + 16 / + 24); length 0 = unnamed.
     var pos = 0;
     if (_tok_type(pos) != SQLT_CREATE) { return PATRA_ERR_SYNTAX; }
     pos = pos + 1;
     if (_tok_type(pos) != SQLT_INDEX) { return PATRA_ERR_SYNTAX; }
     pos = pos + 1;
+    store64(_spr() + PR_ITEMS + 16, 0);
+    store64(_spr() + PR_ITEMS + 24, 0);
+    if (_tok_type(pos) == SQLT_IDENT) {
+        if (_ident_fits(pos, SCH_XIDX_NAME_MAX) == 0) { return PATRA_ERR_SYNTAX; }
+        store64(_spr() + PR_ITEMS + 16, _tok_ptr(pos));
+        store64(_spr() + PR_ITEMS + 24, _tok_len(pos));
+        pos = pos + 1;
+    }
     if (_tok_type(pos) != SQLT_ON) { return PATRA_ERR_SYNTAX; }
     pos = pos + 1;
     if (_tok_type(pos) != SQLT_IDENT) { return PATRA_ERR_SYNTAX; }

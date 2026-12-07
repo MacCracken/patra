@@ -7,13 +7,14 @@
 - **SQL subset** — CREATE TABLE, CREATE INDEX, ALTER TABLE (ADD / DROP COLUMN + RENAMEs), DROP TABLE, INSERT (with `OR IGNORE`), SELECT (*, column list, aggregates), WHERE (including LIKE), UPDATE, DELETE, ORDER BY, LIMIT, VACUUM
 - **Aggregates** — COUNT(*), and SUM, MIN, MAX over INT columns, with WHERE support
 - **B-tree storage** — pages in a single `.patra` file, crash-safe with WAL + flock on Linux; a process that dies mid-transaction is recovered before the next statement on any other handle (since 1.16.0; other targets: [SECURITY.md](SECURITY.md#supported-deployments))
-- **Indexes** — B-tree indexes on INT *and* STR columns (STR keys via djb2-64 hash + verify-on-hit)
+- **Indexes** — B-tree indexes on INT *and* STR columns (STR keys via djb2-64 hash + verify-on-hit): one primary index per table, plus up to seven named ones (`CREATE INDEX name ON t (col)`, since 1.17.0); `ORDER BY <indexed INT column> … LIMIT n` walks the index and stops at the limit
 - **Transactions** — BEGIN/COMMIT/ROLLBACK with write-ahead logging
 - **Durability modes** — per-write fsync (default) or opt-in group-commit / batched fsync (`patra_set_sync_mode`)
 - **Prepared statements + bind params** — `?` placeholders with `patra_prepare` / `patra_bind_*`; parse-once, dispatch-many
 - **Concurrent readers** — `SELECT`s run in parallel (connection-per-thread, lock-free reads; since 1.12.0); writes stay single-writer. **a handle belongs to one thread** (corrected in 1.14.0 — see the Thread-safety note under Usage)
 - **Zero dependencies** — pure Cyrius, no libsqlite3, no FFI
 - **File locking** — `flock` for concurrent process access
+- **Private files** — a new database is created `0600` and its WAL takes the database's mode on Linux (`0600` elsewhere); every descriptor patra opens is close-on-exec on Linux and macOS, so a program the host `exec`s inherits neither (since 1.17.0; an existing database keeps its mode; a `fork`ed child still shares them until it execs)
 - **JSON Lines mode** — append-only log with structured queries (libro integration)
 
 ## Design Principles
@@ -110,7 +111,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.16.6"
+tag = "1.17.0"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",
@@ -226,6 +227,8 @@ stored value).
 | **hoosh** | Model registry, token budgets |
 | **sit** | git-format object store (`hash STR` + `content BYTES`) |
 | **argonaut** | audit-record persistence via libro's `patrastore_append` |
+| **agnostic** | users, API keys, crew outcomes and the crew listing (named index on `submitted`, 1.17.0) |
+| **majra** | durable job queue (`patra_begin` … `patra_commit` per enqueue) |
 
 ## SQL Supported
 
@@ -234,6 +237,7 @@ CREATE TABLE name (col1, col2, ...)
 CREATE TABLE name (id INT AUTOINCREMENT, col2, ...)
 DROP TABLE name
 CREATE INDEX ON name (col)
+CREATE INDEX index_name ON name (col)
 INSERT INTO name VALUES (val1, val2, ...)
 INSERT INTO name (col1, col2) VALUES (val1, val2)
 INSERT OR IGNORE INTO name VALUES (val1, val2, ...)
@@ -267,6 +271,31 @@ by where its payload sat on disk. Table and column names are at most 31 bytes; a
 `CREATE TABLE` or `ALTER TABLE` that defines a longer one returns
 `PATRA_ERR_SYNTAX` (the name used to be cut to 31 bytes, leaving a table no
 statement could reach). A failed query returns `0`.
+
+**One primary index, and named ones beside it (1.17.0).** `CREATE INDEX ON t (col)`
+sets the table's *primary* index, as it always has: `CREATE TABLE` gives the first
+`INT` column one, a second unnamed `CREATE INDEX` replaces it, and `INSERT OR
+IGNORE` / `patra_insert_row_or_ignore` probe it for a conflict. `CREATE INDEX name
+ON t (col)` adds a *named* index beside it — up to seven a table, names unique
+within the table and at most 31 bytes, on an `INT` or `STR` column — and every
+write keeps it. A name already there is `PATRA_ERR_EXISTS` (no rebuild, so it can
+be issued on every start); an eighth is `PATRA_ERR_FULL`. A `WHERE` lookup uses a
+named index when the primary does not serve it, and `SELECT … ORDER BY col …
+LIMIT n` on an indexed `INT` column walks that index newest- or oldest-first and
+stops once it has `n` rows (ties included), instead of reading and sorting every
+match. Rows tied on every `ORDER BY` column then come back in index order, which
+can differ from a scan's — end the `ORDER BY` with a unique column where the order
+of ties matters. ⚠ **A file in which a named index has been created is format version 2**, and
+stays so after the index's table or column is dropped; a patra before 1.17.0
+refuses to open it ("invalid magic") rather than write rows the index never hears
+of. A file no named index was ever created in is unchanged. There is no `DROP INDEX`; a
+named index goes with its column (`ALTER TABLE … DROP COLUMN`) or its table.
+
+**A STR literal longer than a STR holds is refused (1.17.0).** A `WHERE` comparison
+(`=`, `!=`, `<`, `>`, `<=`, `>=`) of a `STR` column with a literal over 255 bytes is
+`PATRA_ERR_ROWSZ` (a failed query for `SELECT`), as `INSERT` and `UPDATE … SET`
+refuse the same value; it was compared as its 255-byte prefix. `LIKE` takes a
+pattern of any length.
 
 **`CREATE TABLE` needs a column, and distinct names (1.16.2).** `CREATE TABLE t ()`
 is `PATRA_ERR_SYNTAX` — it used to succeed and leave a file that would not open

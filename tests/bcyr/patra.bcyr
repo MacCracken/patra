@@ -854,6 +854,68 @@ fn main() {
     patra_cache_enable(0);
     _bcleanup();
 
+    # --- 1.17.0: a named index costs one more B-tree insert per row ---
+    _bcleanup();
+    _bdb = patra_open(_bpath);
+    patra_exec(_bdb, "CREATE TABLE bench (id INT, val STR)");
+    patra_exec(_bdb, "CREATE INDEX bench_val ON bench (val)");
+    var b_ni = bench_new("insert_1k_named_idx");
+    bench_batch_start(b_ni);
+    for (var nii = 0; nii < 1000; nii = nii + 1) {
+        patra_exec(_bdb, "INSERT INTO bench VALUES (1, 'data')");
+    }
+    bench_batch_stop(b_ni, 1000);
+    vec_push(benches, b_ni);
+    patra_close(_bdb);
+    _bcleanup();
+
+    # --- 1.17.0: agnostic's crew listing (issue 2026-11-06) ---
+    # 10,000 rows in one scope, eleven columns, a TEXT among them. The
+    # listing is the newest 51 of the scope. With the index on scope alone it
+    # reads and sorts the whole scope; with a named index on submitted it
+    # walks that index newest-first and stops (lib.cyr _ord_plan).
+    _bcleanup();
+    _bdb = patra_open(_bpath);
+    patra_exec(_bdb, "CREATE TABLE crews (crew_id STR, scope STR, cname TEXT, cstatus INT, submitted INT, started INT, finished INT, ntasks INT, mode STR, tokens INT, cost INT)");
+    patra_exec(_bdb, "CREATE INDEX ON crews (scope)");
+    var lst_ins = patra_prepare(_bdb, "INSERT INTO crews VALUES (?, 'tenant', 'a crew name', 1, ?, 0, 0, 3, 'live', 100, 7)");
+    var lst_id = fl_alloc(32);
+    patra_begin(_bdb);
+    for (var lsti = 0; lsti < 10000; lsti = lsti + 1) {
+        memcpy(lst_id, "crew-", 5);
+        store8(lst_id + 5, 48 + (lsti / 10000) % 10);
+        store8(lst_id + 6, 48 + (lsti / 1000) % 10);
+        store8(lst_id + 7, 48 + (lsti / 100) % 10);
+        store8(lst_id + 8, 48 + (lsti / 10) % 10);
+        store8(lst_id + 9, 48 + lsti % 10);
+        patra_bind_text(lst_ins, 0, lst_id, 10);
+        patra_bind_int(lst_ins, 1, 1700000000 + lsti * 3);
+        patra_exec_prepared(_bdb, lst_ins);
+    }
+    patra_commit(_bdb);
+    patra_finalize(lst_ins);
+    fl_free(lst_id);
+    var lst_q = "SELECT * FROM crews WHERE scope = 'tenant' ORDER BY submitted DESC, crew_id DESC LIMIT 51";
+    var b_l1 = bench_new("listing_10k_limit51_scope_idx");
+    for (var lsr = 0; lsr < 10; lsr = lsr + 1) {
+        bench_batch_start(b_l1);
+        var lrs = patra_query(_bdb, lst_q);
+        bench_batch_stop(b_l1, 1);
+        if (lrs != 0) { patra_result_free(lrs); }
+    }
+    vec_push(benches, b_l1);
+    patra_exec(_bdb, "CREATE INDEX crews_submitted ON crews (submitted)");
+    var b_l2 = bench_new("listing_10k_limit51_named_idx");
+    for (var lsr2 = 0; lsr2 < 200; lsr2 = lsr2 + 1) {
+        bench_batch_start(b_l2);
+        var lrs2 = patra_query(_bdb, lst_q);
+        bench_batch_stop(b_l2, 1);
+        if (lrs2 != 0) { patra_result_free(lrs2); }
+    }
+    vec_push(benches, b_l2);
+    patra_close(_bdb);
+    _bcleanup();
+
     bench_report_all(benches);
     return 0;
 }

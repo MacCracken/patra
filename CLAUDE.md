@@ -85,6 +85,8 @@ cyrius distlib                               # regenerate dist/patra.cyr from [l
 - **Do not use `break` in while loops with `var` declarations** — unreliable; use flag + `continue` instead
 - **Do not hardcode toolchain versions in CI YAML** — the `cyrius = "X.Y.Z"` pin in `cyrius.cyml` is the only source of truth
 - **Do not add a mutable process global to a writer path** — statements inside a transaction skip the statement mutex, so writers on different databases run concurrently. Per-call state goes on the stack, per-statement results in a TLS slot ([ADR-0005](docs/adr/0005-writer-state-per-call-or-thread.md))
+- **A write that changes rows maintains every index slot** — slot 0 the primary, the named indexes after it (`_ix_*` in `src/table.cyr`, [ADR-0006](docs/adr/0006-named-indexes-beside-the-primary.md)). A file with a named index is header version 2; never write one an older patra could open
+- **Write the new page before what points at it; free the old one after the write that stops naming it** — and never discard `page_write`'s result where a failure leaves damage ([architecture note 005](docs/architecture/005-failed-statement-free-list.md)); the write-failure sweep in `tests/tcyr/patra.tcyr` checks it
 - **A failure path that wrote a page must commit the header or give the page back** — every statement re-reads the header, and a written page left on the on-disk free list is handed out again. Giving a page back must not allocate ([architecture note 005](docs/architecture/005-failed-statement-free-list.md)); the statement sweep in `tests/tcyr/patra.tcyr` checks it
 
 ## Process
@@ -174,7 +176,7 @@ src/
 - **4 KB pages** — standard page size, B-tree nodes fit one page
 - **flock for concurrency** — advisory locking, multi-reader / single-writer
 - **No floating point** — integer comparisons only in WHERE
-- **SQL subset only** — CREATE TABLE, CREATE INDEX, ALTER TABLE (ADD / DROP COLUMN, RENAME TO, RENAME COLUMN), DROP TABLE, INSERT (with optional `OR IGNORE`), SELECT (`*` / column-list / COUNT/SUM/MIN/MAX aggregates, with optional `ORDER BY col [ASC|DESC][, ...]` and `LIMIT`), UPDATE, DELETE, VACUUM. WHERE supports `=, !=, <, >, <=, >=, LIKE` + AND/OR. BYTES columns are programmatic-only (no SQL INSERT / UPDATE / WHERE); TEXT is SQL-writable. No JOINs, no subqueries
+- **SQL subset only** — CREATE TABLE, CREATE INDEX (unnamed = the table's one primary index; `CREATE INDEX name ON t (col)` = a named index beside it, up to 7), ALTER TABLE (ADD / DROP COLUMN, RENAME TO, RENAME COLUMN), DROP TABLE, INSERT (with optional `OR IGNORE`), SELECT (`*` / column-list / COUNT/SUM/MIN/MAX aggregates, with optional `ORDER BY col [ASC|DESC][, ...]` and `LIMIT`), UPDATE, DELETE, VACUUM. WHERE supports `=, !=, <, >, <=, >=, LIKE` + AND/OR. BYTES columns are programmatic-only (no SQL INSERT / UPDATE / WHERE); TEXT is SQL-writable. No JOINs, no subqueries
 
 ## Cyrius Conventions
 

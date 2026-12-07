@@ -1,6 +1,6 @@
 # Patra Completed Phases
 
-> **Last refreshed**: 2026-06-25 (at v1.12.6 cut)
+> **Last refreshed**: 2026-12-07 (at v1.17.0 cut; v1.13.9–1.16.6 still unrecorded here)
 >
 > Narrative summary of shipped milestones and rejected design directions. For the authoritative per-version diff, see [`../../CHANGELOG.md`](../../CHANGELOG.md). Live state lives in [`state.md`](state.md); forward-looking items in [`roadmap.md`](roadmap.md).
 
@@ -33,6 +33,10 @@
   - **1.13.8** a WAL is bound to its database (**format v4**). Found by the 1.13.7 sequence harness within the hour — the audit had missed it. Plus WHERE type mismatches returning `PATRA_ERR_TYPE`.
 
   Net: **893 → 1059 tests**, **7 → 8 fuzz harnesses**, four CI gates that did not exist, and a doc tree swept against measured reality.
+
+- **v1.13.9 – v1.16.6**: not yet written up here — see the CHANGELOG and `state.md`'s release table (doc-health *In-flight*).
+
+- **v1.17.0**: **every open consumer issue closed**, on the cyrius 6.7.18 pin. Seven filings — sit 1.12.2 (descriptors not close-on-exec; the WAL path leaked per open), majra 2.12.3 (a failed before-image read logged as zeros), agnostic (files created `0644`; an INSERT whose page write failed reporting success; an over-length STR literal clamped; a newest-rows listing reading every row). The last needed a feature: **named indexes** (`CREATE INDEX name ON t (col)`, up to seven beside the table's primary, whose unnamed form keeps its meaning because sit's OR IGNORE dedup depends on it — [ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)) and an **ordered index walk** for `ORDER BY … LIMIT` (306× fewer instructions on agnostic's shape); a file with a named index is header version 2. The page-write filing's "check its other callers" became a sweep: a write-failure seam over every statement found about twenty discarded results and the damage behind several (chains freed before the write that stopped naming them, splits truncating before writing, ALTER's last write leaving a table in a layout its schema did not describe); with only `tbl_insert` fixed 1,727 forked children failed, after the fixes none. **2,075 → 2,224 tests**, 43 → 46 benchmarks.
 
 ## Audit slate — closed
 

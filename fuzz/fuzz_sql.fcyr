@@ -403,6 +403,49 @@ if (patra_result_count(rs) != 1) { sys_exit(90); }
 if (patra_result_get_int(rs, 0, 0) != 1) { sys_exit(91); }
 patra_result_free(rs);
 
+# ── Named CREATE INDEX (1.17.0) and over-length STR literals ──
+#
+# The named form is a new parser path. Every malformed shape is a syntax
+# error, never a statement; the well-formed one parses with its name.
+sql_tokenize("CREATE INDEX nx");
+if (sql_parse() == PATRA_OK) { sys_exit(200); }
+sql_tokenize("CREATE INDEX nx ON");
+if (sql_parse() == PATRA_OK) { sys_exit(201); }
+sql_tokenize("CREATE INDEX nx ON fuzz");
+if (sql_parse() == PATRA_OK) { sys_exit(202); }
+sql_tokenize("CREATE INDEX nx ON fuzz (");
+if (sql_parse() == PATRA_OK) { sys_exit(203); }
+sql_tokenize("CREATE INDEX nx ny ON fuzz (id)");
+if (sql_parse() == PATRA_OK) { sys_exit(204); }
+sql_tokenize("CREATE INDEX ON ON fuzz (id)");
+if (sql_parse() == PATRA_OK) { sys_exit(205); }
+sql_tokenize("CREATE INDEX index_name_of_thirty_two_bytes_x ON fuzz (id)");
+if (sql_parse() == PATRA_OK) { sys_exit(206); }
+sql_tokenize("CREATE INDEX 42 ON fuzz (id)");
+if (sql_parse() == PATRA_OK) { sys_exit(207); }
+sql_tokenize("CREATE INDEX nx ON fuzz (id)");
+if (sql_parse() != PATRA_OK) { sys_exit(208); }
+if (load64(_spr() + PR_ITEMS + 24) != 2) { sys_exit(209); }
+sql_tokenize("CREATE INDEX ON fuzz (id)");
+if (sql_parse() != PATRA_OK) { sys_exit(210); }
+if (load64(_spr() + PR_ITEMS + 24) != 0) { sys_exit(211); }
+
+if (patra_exec(db, "CREATE INDEX fz_name ON fuzz (name)") != PATRA_OK) { sys_exit(212); }
+if (patra_exec(db, "CREATE INDEX fz_name ON fuzz (name)") != PATRA_ERR_EXISTS) { sys_exit(213); }
+if (patra_exec(db, "CREATE INDEX fz_ghost ON fuzz (ghost)") != PATRA_ERR_NOTFOUND) { sys_exit(214); }
+if (patra_exec(db, "CREATE INDEX fz_x ON ghost (id)") != PATRA_ERR_NOTFOUND) { sys_exit(215); }
+rs = patra_query(db, "SELECT * FROM fuzz WHERE name = 'three'");
+if (patra_result_count(rs) != 1) { sys_exit(216); }
+patra_result_free(rs);
+# A STR literal longer than a STR holds is refused wherever it is compared.
+var olq = fl_alloc(512);
+memcpy(olq, "SELECT * FROM fuzz WHERE name = '", 33);
+memset(olq + 33, 120, 300);
+memcpy(olq + 333, "'", 1);
+store8(olq + 334, 0);
+if (patra_query(db, olq) != 0) { sys_exit(217); }
+fl_free(olq);
+
 patra_close(db);
 xunlink(tpath);
 

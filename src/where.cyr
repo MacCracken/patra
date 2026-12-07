@@ -133,8 +133,16 @@ fn _cmp_str(row_str, cmp_ptr, cmp_len, op): i64 {
 # separate contract change, not a type mismatch, so it is left alone.
 #
 # A column that does not resolve is deliberately NOT an error here — that stays
-# where_eval's existing no-match behaviour. Returns PATRA_OK or PATRA_ERR_TYPE.
-# (audit 2026-08-18 S2-7)
+# where_eval's existing no-match behaviour. Returns PATRA_OK, PATRA_ERR_TYPE,
+# or PATRA_ERR_ROWSZ. (audit 2026-08-18 S2-7)
+#
+# 1.17.0: a STR literal longer than a STR slot holds (COL_STR_SZ - 1 = 255
+# bytes) is PATRA_ERR_ROWSZ, as the same value is refused by INSERT and
+# UPDATE SET. It was taken as given here and cut to its 255-byte prefix where
+# it was hashed for an index probe (_str_hash64) or laid into a row-sized key
+# (row_write_str), so a query and a write disagreed about the same value.
+# LIKE is exempt: its operand is a pattern, not a value, and a pattern longer
+# than any value it matches is well-formed. (issue 2026-11-05, from agnostic)
 fn where_validate_types(schema, ncols, pr): i64 {
     var wcount = load64(pr + PR_WHERE_N);
     for (var i = 0; i < wcount; i = i + 1) {
@@ -149,6 +157,9 @@ fn where_validate_types(schema, ncols, pr): i64 {
             }
             if (ct == COL_STR) {
                 if (vt != COL_STR) { return PATRA_ERR_TYPE; }
+                if (load64(cond + WH_CMP_OP) != CMP_LIKE) {
+                    if (load64(cond + WH_STR_LEN) > COL_STR_SZ - 1) { return PATRA_ERR_ROWSZ; }
+                }
             }
         }
     }

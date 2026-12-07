@@ -20,7 +20,12 @@ enum ChainBound { MAX_CHAIN_PAGES = 1125899906842624; }
 enum IdxProbe { IDX_PROBE_MAX = 65536; }
 
 # Magic: "PTRA" as little-endian u32 (P=0x50 T=0x54 R=0x52 A=0x41)
-enum PatraFmt { PATRA_MAGIC = 0x41525450; PATRA_VER = 1; }
+# PATRA_VER_XIDX (1.17.0): the version a file takes when a table in it gets a
+# named index (btree.cyr SchXidx). Every other file stays PATRA_VER, so a patra
+# from before 1.17.0 still opens it; one with a named index it refuses, as it
+# refuses any version it does not know, rather than write rows the index never
+# hears of.
+enum PatraFmt { PATRA_MAGIC = 0x41525450; PATRA_VER = 1; PATRA_VER_XIDX = 2; }
 
 enum PageType  { PAGE_FREE = 0; PAGE_DATA = 1; PAGE_SCHEMA = 2; PAGE_BTREE = 3; PAGE_BYTES = 4; }
 # COL_TEXT is variable-length text: SQL-writable (string literals), stored in
@@ -173,6 +178,25 @@ fn _pt_flock_contended(r): i64 {
     return 0;
 }
 
+# The close-on-exec open flag of this target, or 0 where it has none (1.17.0).
+# Every descriptor patra opens takes it: none is meant to cross an `exec`, and
+# without it a consumer's child (sit runs `ssh` and `owl`) held the database,
+# and the WAL while one existed, open read-write for as long as it ran — its
+# locks and inode with it. The value differs per target, so it comes from the
+# stdlib: Linux 02000000 on both arches, Darwin 0x1000000. Windows file handles
+# are not inherited unless asked for, and agnos's open has no such bit, so both
+# take 0 (file_open's agnos bridge would drop it anyway). Shaped like
+# wal.cyr's _wal_open_nb. (issue 2026-10-20, from sit 1.12.2)
+fn _pt_cloexec(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return O_CLOEXEC;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    return O_CLOEXEC;
+    #endif
+    return 0;
+}
+
 # Flush a file's data to stable storage. fdatasync where the target has it
 # (Linux, macOS): the WAL hot path and group commit are priced on it, and fsync
 # would add a metadata sync to every commit. Elsewhere, the stdlib's xfsync:
@@ -238,6 +262,56 @@ fn _pt_fdatasync(fd): i64 {
     #endif
 }
 
+# Test-only I/O fault seams (1.17.0), the twins of the sync seam above. While
+# `_pt_read_fail_on` is 1, a _pt_read of the fd in `_pt_read_fail_fd` fails
+# with -5 (EIO) once `_pt_read_fail_skip` more reads of it have succeeded —
+# every read after that, or, with `_pt_read_fail_once` 1, that one only. The
+# write seam is the same for _pt_write. Only the reads and writes a failure
+# path depends on go through them: the WAL's before-image read
+# (wal.cyr _wal_log_page_inner) and page_write's write (page.cyr). Neither
+# failure can be produced otherwise — the before-image read was found failing
+# under an emulator (qemu-user's EFAULT race) by reading the code, and a
+# page write fails on EIO or a full disk. `_hits` counts the failures made, so
+# a sweep knows when to stop. Nothing outside tests/ sets these.
+var _pt_read_fail_on = 0;
+var _pt_read_fail_fd = 0;
+var _pt_read_fail_skip = 0;
+var _pt_read_fail_once = 0;
+var _pt_read_fail_hits = 0;
+var _pt_write_fail_on = 0;
+var _pt_write_fail_fd = 0;
+var _pt_write_fail_skip = 0;
+var _pt_write_fail_once = 0;
+var _pt_write_fail_hits = 0;
+
+fn _pt_read(fd, buf, n): i64 {
+    if (_pt_read_fail_on != 0) {
+        if (fd == _pt_read_fail_fd) {
+            if (_pt_read_fail_skip == 0) {
+                if (_pt_read_fail_once != 0) { _pt_read_fail_on = 0; }
+                _pt_read_fail_hits = _pt_read_fail_hits + 1;
+                return 0 - 5;
+            }
+            _pt_read_fail_skip = _pt_read_fail_skip - 1;
+        }
+    }
+    return sys_read(fd, buf, n);
+}
+
+fn _pt_write(fd, buf, n): i64 {
+    if (_pt_write_fail_on != 0) {
+        if (fd == _pt_write_fail_fd) {
+            if (_pt_write_fail_skip == 0) {
+                if (_pt_write_fail_once != 0) { _pt_write_fail_on = 0; }
+                _pt_write_fail_hits = _pt_write_fail_hits + 1;
+                return 0 - 5;
+            }
+            _pt_write_fail_skip = _pt_write_fail_skip - 1;
+        }
+    }
+    return sys_write(fd, buf, n);
+}
+
 # Acquire exclusive (write) lock
 fn patra_lock_ex(fd): i64 { return _pt_flock(fd, LOCK_EX); }
 # Acquire shared (read) lock
@@ -287,7 +361,10 @@ fn patra_hdr_write(fd, buf): i64 {
 # Verify header magic, version, and internal bounds.
 fn patra_hdr_verify(buf): i64 {
     if (load32(buf + HDR_MAGIC) != PATRA_MAGIC) { return PATRA_ERR_MAGIC; }
-    if (load32(buf + HDR_VER) != PATRA_VER) { return PATRA_ERR_MAGIC; }
+    var hver = load32(buf + HDR_VER);
+    if (hver != PATRA_VER) {
+        if (hver != PATRA_VER_XIDX) { return PATRA_ERR_MAGIC; }
+    }
     var pgc = load64(buf + HDR_PGCOUNT);
     if (pgc < 1) { return PATRA_ERR_PAGE; }
     var fh = load64(buf + HDR_FREEHEAD);
@@ -371,14 +448,19 @@ fn _sch_ncols_clamped(schema): i64 {
 # was never truncated. Every flag is spelled symbolically now.
 
 # Create new .patra file (O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW,
-# mode 0644 = 420). O_EXCL already refuses an existing target; O_NOFOLLOW
+# mode 0600 = 384). O_EXCL already refuses an existing target; O_NOFOLLOW
 # additionally refuses a symlink pointed at the target path.
+# 1.17.0: 0600, owner only. It was 0644, so every user on the host could read
+# what the application stored (agnostic keeps Argon2 hashes in one). A database
+# that should be shared is chmod'ed by its owner; patra_open never changes the
+# mode of a file it did not create, and a WAL takes its database's (wal_start).
+# (issue 2026-11-05, from agnostic 0.2.2's audit)
 # Routed through file_open (io) not raw sys_open: agnos's sys_open is
 # length-carrying (name, namelen, flags) and uses its own AO_* flag bits,
 # so file_open bridges the ABI, including O_EXCL and O_NOFOLLOW since
 # cyrius 6.6.4 (Linux: verbatim passthrough).
 fn _pt_file_create(path): i64 {
-    var fd = file_open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 420);
+    var fd = file_open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | _pt_cloexec(), 384);
     if (fd < 0) { return 0 - 1; }
     # 1.16.2: a file that could not be given its header is removed. It was
     # left empty (or short), and every later open of the path then failed
@@ -400,10 +482,29 @@ fn _pt_file_create(path): i64 {
     return fd;
 }
 
+# Give `dst_fd` the permission bits of `src_fd` (1.17.0): a new WAL takes its
+# database's. wal_start creates the WAL 0600 and then, where the target can
+# fstat an fd (Linux), sets it to exactly the database's bits. A WAL holds the
+# database's pages, so it should be readable by exactly who can read the
+# database: no more (it was 0644 whatever the database was), and no less — on
+# a database shared through its group, a member that cannot open a crashed
+# writer's WAL finds no WAL to recover and reads the dead transaction's pages.
+# Elsewhere, and when the fstat or fchmod fails, the WAL stays 0600, the narrow
+# side. STAT_MODE / STAT_BUFSZ come from the stdlib's per-target Stat enum.
+fn _pt_match_mode(src_fd, dst_fd): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var st[STAT_BUFSZ];
+    if (sys_fstat(src_fd, &st) == 0) {
+        sys_fchmod(dst_fd, load32(&st + STAT_MODE) & 511);
+    }
+    #endif
+    return 0;
+}
+
 # Open existing .patra file (O_RDWR | O_NOFOLLOW). Refuses symlinked targets
 # on Linux. file_open bridges the agnos ABI (namelen + AO_* flags).
 fn _pt_file_open(path): i64 {
-    return file_open(path, O_RDWR | O_NOFOLLOW, 0);
+    return file_open(path, O_RDWR | O_NOFOLLOW | _pt_cloexec(), 0);
 }
 
 # fsync the DIRECTORY containing `path` (1.14.0).
@@ -442,7 +543,7 @@ fn _pt_sync_dir(path): i64 {
         store8(d + dl, 0);
         dir = d;
     }
-    var dfd = file_open(dir, O_RDONLY | O_DIRECTORY, 0);
+    var dfd = file_open(dir, O_RDONLY | O_DIRECTORY | _pt_cloexec(), 0);
     if (dfd >= 0) {
         _pt_fdatasync(dfd);
         sys_close(dfd);
@@ -551,6 +652,10 @@ var _patra_tls_ready = 0;    # published once every slot index is assigned
 # readers parse concurrently (v1.12.0 dropped the statement mutex on the read
 # path), so a shared flag would cross-contaminate parses.
 var TLS_LEXERR = 0 - 1;
+# 1.17.0: the first page_write of the running statement that failed, or 0
+# (page.cyr _pt_wfail_*). Per thread, like the writer's other per-statement
+# results (ADR-0005).  #skip-lint
+var TLS_WFAIL = 0 - 1;
 
 fn _patra_tls_ensure(): i64 {
     if (_patra_tls_ready == 1) { return 0; }
@@ -565,6 +670,8 @@ fn _patra_tls_ensure(): i64 {
         TLS_BTERR = thread_local_alloc();
         TLS_LASTREF = thread_local_alloc();
         TLS_AFFECTED = thread_local_alloc();
+        # 1.17.0: the statement's first failed page write (page.cyr).
+        TLS_WFAIL = thread_local_alloc();
         _patra_tls_ready = 1;
     }
     while (_patra_tls_ready == 0) { }   # loser waits for the winner to publish

@@ -92,3 +92,38 @@ marks the transaction and COMMIT rolls it back.
   `_pt_scratch_free` the copy before freeing chains (`tbl_update` does).
 - **Don't call `_bt_push_up` outside `btree_insert`'s split**: it takes its
   buffers and pages from the reservation.
+
+## 1.17.0: a page write that fails
+
+Everything above was written for a refused *allocation*. A failed *write*
+(`page_write`: EIO, a full disk, or the WAL refusing its before-image) breaks
+one more assumption — that giving a page back succeeds — and was mostly
+ignored: about twenty callers discarded the result. Three rules now hold.
+
+1. **A statement never reports success over a failed page write.**
+   `page_write` records the statement's first failure in a per-thread slot
+   (`_pt_wfail_*`, page.cyr); `_stmt_tx_mark` clears it and `_stmt_tx_check`
+   turns a `PATRA_OK` over one into that error, in all six write entry points.
+   Inside a transaction that marks it, and COMMIT rolls it back.
+2. **Write the new thing before the thing that points at it, and free the old
+   thing after.** `tbl_insert` writes a new tail page before linking it; both
+   B-tree splits write the new right half before truncating the old node;
+   `tbl_delete` frees an emptied page after its predecessor is relinked;
+   `tbl_update` and `tbl_delete` free a row's old TEXT / BYTES chains only
+   after the page that stops naming them is written (and UPDATE gives the new
+   chains back if it is not); ALTER writes its new data root and schema before
+   freeing a page. In each case the old order, failing between the two writes,
+   left the file pointing at a free-list node or at a page in the wrong shape.
+3. **A failure that leaves the in-memory free list moved commits the header**
+   (`_db_hdr_commit_moved`, rule 1 above) in INSERT (both paths), CREATE TABLE
+   and ALTER ADD / DROP COLUMN's aborts before anything is freed, which
+   otherwise give their pages back and return. While writes fail, giving back
+   fails too, and a page given back was written before it was taken; committing
+   makes it leaked rather than listed.
+
+Outside a transaction there is still no undo: a multi-page statement whose
+write fails part-way keeps what it wrote, and an index can disagree with its
+rows. What the rules guarantee is that the caller is told, and that the file
+opens with a well-formed free list and readable values.
+`test_statements_report_failed_writes` checks exactly that (note 004).
+

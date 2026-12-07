@@ -44,8 +44,10 @@ fn row_write_int(row, off, val): i64 {
     store64(row + off, val);
 }
 
-# Write string value padded to COL_STR_SZ (256 bytes), null-terminated
-# Write string value to row at offset (padded to 64 bytes)
+# Write string value padded to COL_STR_SZ (256 bytes), null-terminated.
+# The clamp is a bound on the slot, not a rule: every caller refuses a value
+# over COL_STR_SZ - 1 bytes first (INSERT, UPDATE SET, patra_insert_row — the
+# last before its OR IGNORE probe since 1.17.0).
 fn row_write_str(row, off, ptr, len): i64 {
     memset(row + off, 0, COL_STR_SZ);
     var n = len;
@@ -97,7 +99,9 @@ fn _memeq256(a, b): i64 {
 # bytes followed by zero-padding to COL_STR_SZ — so a query-time literal
 # "alice" (len 5) hashes identically to the 256-byte zero-padded slot
 # row_write_str produced. WHERE-indexed-eq verifies hits with where_eval,
-# so collisions are correctness-neutral; djb2 is enough.
+# so collisions are correctness-neutral; djb2 is enough. The clamp bounds the
+# 256-byte slot a row key passes; a WHERE literal over 255 bytes never gets
+# here (where_validate_types refuses it, 1.17.0).
 fn _str_hash64(ptr, len): i64 {
     var h = 5381;
     var n = len;

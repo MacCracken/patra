@@ -223,5 +223,80 @@ if (hdr_nrows(db2) != after) { sys_exit(82); }
 if (lock_is_free() != 1) { sys_exit(83); }
 patra_close(db2);
 
+# ── 8. Named indexes keep agreeing with the rows (1.17.0) ──
+#
+# A primary index on id and a named one on v. After each ordering of
+# mutations, the lookup through the named index and the aggregate scan return
+# the same rows, and ORDER BY v ... LIMIT — the ordered walk over the named
+# index — returns the head of the full sort.
+
+fn named_vs_scan(db): i64 {
+    var a = patra_query(db, "SELECT id FROM t WHERE v = 50");
+    if (a == 0) { return 0 - 1; }
+    var na = patra_result_count(a);
+    patra_result_free(a);
+    var b = patra_query(db, "SELECT COUNT(*) FROM t WHERE v = 50");
+    if (b == 0) { return 0 - 1; }
+    var nb = patra_result_get_int(b, 0, 0);
+    patra_result_free(b);
+    if (na != nb) { return 0 - 1; }
+    return na;
+}
+
+fn walk_vs_sort(db): i64 {
+    var full = patra_query(db, "SELECT v, id FROM t ORDER BY v DESC, id DESC");
+    var lim = patra_query(db, "SELECT v, id FROM t ORDER BY v DESC, id DESC LIMIT 7");
+    var ok = 1;
+    if (full == 0) { ok = 0; }
+    if (lim == 0) { ok = 0; }
+    if (ok == 1) {
+        var want = patra_result_count(full);
+        if (want > 7) { want = 7; }
+        if (patra_result_count(lim) != want) { ok = 0; }
+        for (var i = 0; i < want; i = i + 1) {
+            if (ok == 1) {
+                if (patra_result_get_int(full, i, 0) != patra_result_get_int(lim, i, 0)) { ok = 0; }
+                if (patra_result_get_int(full, i, 1) != patra_result_get_int(lim, i, 1)) { ok = 0; }
+            }
+        }
+    }
+    if (full != 0) { patra_result_free(full); }
+    if (lim != 0) { patra_result_free(lim); }
+    return ok;
+}
+
+db = fresh();
+if (patra_exec(db, "CREATE INDEX t_v ON t (v)") != PATRA_OK) { sys_exit(90); }
+for (var r8 = 0; r8 < 40; r8 = r8 + 1) {
+    patra_exec(db, "INSERT INTO t VALUES (5, 50)");
+    patra_exec(db, "INSERT INTO t VALUES (6, 60)");
+    patra_exec(db, "INSERT INTO t VALUES (7, 70)");
+}
+if (named_vs_scan(db) != 40) { sys_exit(91); }
+if (walk_vs_sort(db) != 1) { sys_exit(92); }
+patra_exec(db, "DELETE FROM t WHERE id = 6");
+if (named_vs_scan(db) != 40) { sys_exit(93); }
+if (walk_vs_sort(db) != 1) { sys_exit(94); }
+patra_exec(db, "UPDATE t SET v = 50 WHERE id = 7");
+if (named_vs_scan(db) != 80) { sys_exit(95); }
+if (walk_vs_sort(db) != 1) { sys_exit(96); }
+patra_begin(db);
+patra_exec(db, "UPDATE t SET v = 55 WHERE id = 5");
+patra_exec(db, "DELETE FROM t WHERE id = 7");
+patra_rollback(db);
+if (named_vs_scan(db) != 80) { sys_exit(97); }
+if (walk_vs_sort(db) != 1) { sys_exit(98); }
+patra_exec(db, "ALTER TABLE t ADD COLUMN w INT");
+if (named_vs_scan(db) != 80) { sys_exit(99); }
+patra_exec(db, "VACUUM t");
+if (named_vs_scan(db) != 80) { sys_exit(100); }
+if (walk_vs_sort(db) != 1) { sys_exit(101); }
+patra_close(db);
+db = patra_open(_p);
+if (named_vs_scan(db) != 80) { sys_exit(102); }
+if (load32(_db_hdr(db) + HDR_VER) != PATRA_VER_XIDX) { sys_exit(103); }
+patra_close(db);
+
 xunlink(_p);
+xunlink("fuzz_stmtseq.patra.wal");
 sys_exit(0);

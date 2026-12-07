@@ -11,7 +11,7 @@
 fn jsonl_open(path): i64 {
     # 1.14.3: O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW spelled by name — the literal 132162
     # carried the x86_64 O_NOFOLLOW bit, which is O_LARGEFILE on aarch64 (cyrius 6.6.4).
-    return file_open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW, 420);
+    return file_open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | _pt_cloexec(), 420);
 }
 
 # Close JSONL file

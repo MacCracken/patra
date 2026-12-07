@@ -1,6 +1,6 @@
 # Patra Development Roadmap
 
-> **Last refreshed**: 2026-10-19 (v1.16.6)
+> **Last refreshed**: 2026-12-07 (v1.17.0)
 >
 > Thin **backlog index**, **forward-looking only**. Nothing shipped belongs here —
 > per-release detail lives in [`../../CHANGELOG.md`](../../CHANGELOG.md), the
@@ -8,12 +8,25 @@
 > in [`state.md`](state.md). Open consumer requests live one-file-each in
 > [`requests/`](requests/); upstream cyrius bugs in [`issues/`](issues/).
 
-> **Current**: **v1.16.6**, cyrius pin **6.7.10**, zero `[deps.*]` git blocks.
-> Gates green: **2075 tests** (+ 6 raw-include, + 18 in the no-`patra_init`
-> process), **8/8 fuzz**, 43 benchmarks, lint 0-warn, fmt clean, libro 15/15,
+> **Current**: **v1.17.0**, cyrius pin **6.7.18**, zero `[deps.*]` git blocks.
+> Gates green: **2224 tests** (+ 6 raw-include, + 24 in the no-`patra_init`
+> process), **8/8 fuzz**, 46 benchmarks, lint 0-warn, fmt clean, libro 15/15,
 > vidya 19/19, `dist/` in sync (**14** sidecar leaves), no raw syscalls or
-> numeric open flags, no bare `/tmp` literal, no dangling doc links. Binary
-> **272,008 B** DCE-on / 411,272 B DCE-off.
+> numeric open flags, no bare `/tmp` literal, no dangling doc links. Binary **232,768 B** DCE-on /
+> 372,032 B DCE-off.
+>
+> **v1.17.0 closes every open consumer-filed issue** (seven: sit 1.12.2 ×2, majra
+> 2.12.3, agnostic ×4) on the cyrius 6.7.18 pin. agnostic's newest-first listing
+> needed a second index on a table: `CREATE INDEX name ON t (col)` adds up to
+> seven named indexes beside the primary, whose unnamed form keeps its meaning
+> ([ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)), and `ORDER BY
+> <indexed INT column> … LIMIT n` walks the index and stops (306× fewer
+> instructions on agnostic's shape); a file with a named index is header version
+> 2. No write statement reports success over a failed `page_write` (the item
+> below that stood here since v1.16.2 is closed), a failed before-image read is
+> refused, files are `0600` with the WAL following its database, descriptors are
+> close-on-exec, the WAL path no longer leaks, and an over-length STR literal is
+> refused. CHANGELOG [1.17.0].
 >
 > **v1.16.6 refuses a negative BYTES / TEXT length at the insert and the bind,
 > and reads a stored one as no length** (cyrius issue
@@ -98,8 +111,20 @@ sovereignty"*.
 
 ## Open backlog
 
-**Consumer requests**: none open. **Consumer-filed bugs**: none open — the two
-from libro 2.10.8 shipped in v1.16.1 (below).
+**Consumer requests**: two open, both from sit 1.13.0 (2026-10-30), both performance:
+[`requests/2026-10-30-sit-delete-update-by-index.md`](requests/2026-10-30-sit-delete-update-by-index.md)
+(`DELETE` / `UPDATE … WHERE <indexed column> = …` walk every data page; `SELECT` uses
+the B-tree — 4,000 single-row deletes over 4,000 rows 2,084 ms against 108 ms of
+`SELECT`s) and
+[`requests/2026-10-30-sit-transaction-syncs-per-page.md`](requests/2026-10-30-sit-transaction-syncs-per-page.md)
+(the WAL is `fdatasync`ed once per distinct page a transaction touches, so 10,000
+index rows in one transaction take 6.8 s on an SSD; also the trigger of the deferred
+WAL-dedup item below). sit's first one reads on the named indexes of v1.17.0: a
+`DELETE` / `UPDATE` by an indexed column would walk one index, and now there may be
+several to choose from (`_idx_plan` already picks among them for a `SELECT`).
+**Consumer-filed bugs**: none open — the seven filed between 2026-10-20 and
+2026-11-06 (sit 1.12.2 ×2, majra 2.12.3, agnostic ×4) shipped in v1.17.0 (below),
+the two from libro 2.10.8 in v1.16.1.
 **Upstream cyrius issues filed by patra**: none open. **Upstream agnos issues**:
 none open — the one filed at v1.15.0 (contended `flock` never waited) was
 resolved in agnos **1.57.7** and archived there
@@ -107,6 +132,13 @@ resolved in agnos **1.57.7** and archived there
 
 ### Recently shipped
 
+- **v1.17.0** — all seven consumer filings, each moved to [`issues/archive/`](issues/archive/):
+  named indexes and the ordered index walk (agnostic, [ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)),
+  failed page writes reported everywhere and the damaging write orders fixed
+  (agnostic), a failed before-image read refused (majra), `0600` files and
+  close-on-exec descriptors (agnostic, sit), the WAL path freed (sit), an
+  over-length STR literal refused (agnostic). cyrius 6.7.10 → 6.7.18.
+  CHANGELOG [1.17.0].
 - **v1.16.3** — `_pt_flock_contended` reads -11 as contended on Windows
   (cyrius ≥ 6.7.12's `LockFileEx`); the fork-free contended-open test, run on
   cass. CHANGELOG [1.16.3].
@@ -135,26 +167,69 @@ here — `wal_rollback` giving up a WAL it could not read, a database without an
 identity having no crash recovery, the unverified header re-read, the 0 handle
 — and one it opened itself, the unchecked allocations (CHANGELOG [1.16.2]).
 
-- **`page_write`'s result is discarded at most of its 30 call sites —
-  outside a transaction** (found at v1.16.2). Inside a transaction this is
-  handled since v1.16.2: `wal_log_page` marks the transaction when it cannot log
-  a before-image, `page_write` then refuses that page, and `patra_commit` rolls
-  the whole transaction back rather than commit part of it (an overflowed one
-  used to commit what it wrote and return `PATRA_ERR_FULL`). In autocommit
-  `page_write` fails only on a real seek or write error, and the statement
-  still carries on and reports success; there is no undo there. 1.13.4 tried
-  failing those writes outright and backed out (a half-written page hung
-  `tbl_insert`'s tail walk), so this wants the statement paths to propagate
-  one site at a time, B-tree splits last. Since v1.16.2 a split takes every
-  page and buffer before its first write, so a refused *allocation* can no
-  longer leave it half-done; a failed *write* part-way up still can.
-  *Trigger*: the next change to `page.cyr` or a statement path. *Medium;
-  small bites.*
+- **Read-modify-write paths discard `page_read`'s result** (found by the
+  v1.17.0 review, pre-existing; *Medium*). `tbl_insert` (the tail read and the
+  tail walk), `tbl_update`, `tbl_delete` (and its relink read), `tbl_drop`'s
+  chain walk, `_bt_push_up`'s parent read and `_bt_leaf_compact` read a page,
+  modify the buffer and write it back without checking the read. A failed read
+  leaves the buffer holding the slab's previous page (`pg_alloc` does not zero),
+  which is then written over a live page or followed as a `DP_NEXT` — DROP can
+  free another table's pages — and the statement answers `PATRA_OK`. Same
+  trigger as majra's before-image filing (EIO; qemu-user's EFAULT). *Trigger*:
+  now — correctness, not a feature. *Medium (`page_read_checked` at each site,
+  a page-read seam, a read-failure sweep beside the write sweep).*
+- **`patra_rollback` answers `PATRA_ERR_FULL` for a transaction holding a
+  refused write, though its restore is complete** (found at v1.17.0,
+  pre-existing). `wal_rollback` ends with a backstop that reports an
+  "incomplete" restore whenever the slot is marked (`WS_OVERFLOW`), which a
+  refused before-image and, since v1.16.2, any statement that failed after
+  writing set. But a page whose before-image could not be logged is never
+  written (`page_write` refuses it), so every page the transaction changed is
+  restored. `patra_commit`'s answer for such a transaction (rolled back,
+  `PATRA_ERR_FULL` / `PATRA_ERR_IO`) is right; an explicit ROLLBACK's is a false
+  alarm. *Trigger*: a consumer that reads ROLLBACK's result. *Small (return 0
+  once the restore completed; keep the backstop's comment as history).*
+- **The stdlib `memset` / `memcpy` are byte loops** (measured at v1.17.0, about
+  27 instructions a byte: one extra 4 KB `memset` per B-tree leaf split cost
+  3,400 instructions per INSERT). The query path clears its whole result buffer
+  (`memset(rs, 0, total)`, `TBL_NROWS` × row size on a scan), which is most of the
+  1,045,501,307 instructions agnostic's listing cost without its named index.
+  A cyrius matter — written up here, **not filed** (`lib/string.cyr` says why
+  the x86 `rep movsb` / `rep stosb` forms went). Inside patra the row area of a
+  result buffer may not need clearing — each row is copied in whole before
+  `RS_NROWS` counts it — which wants checking against the projection and
+  materialize paths before it is dropped. *Trigger*: a consumer that measures a
+  scan. *Small.*
+- **`_idx_plan` takes the first index the WHERE names, not the most selective**
+  (v1.17.0 review). A `!=` or a wide range on the primary is chosen over an
+  equality on a named column, declines at 1,024 refs, and the named index is
+  never tried; the query scans. Trying each constrained slot in turn until one
+  narrows would fix it. *Trigger*: a consumer whose WHERE constrains two indexed
+  columns. *Small.*
+- **An index root moved by a split is recorded by a schema write that is not
+  undone if it fails** (v1.17.0 review, pre-existing for the primary). INSERT
+  and UPDATE write the schema page after the split's pages; when that write fails
+  outside a transaction the statement fails, but the header is committed and the
+  index keeps its old root — the left half — losing the right half's keys from
+  lookups and walks. Inside a transaction COMMIT rolls it back. *Trigger*: with
+  the item below. *Medium (write the new root before truncating the old one
+  needs the schema in the split's reservation).*
+- **No `DROP INDEX`, and no rebuild of a live named index** (v1.17.0). A named
+  index goes with its column (`ALTER … DROP COLUMN`) or its table, and only an
+  ALTER ADD / DROP COLUMN rebuilds one — `CREATE INDEX name` on a live name is
+  `PATRA_ERR_EXISTS` on purpose, so it can be issued on every start. A named
+  index a failed autocommit write left out of step with its rows has no direct
+  repair. Nor does a file go back to header version 1 once its last named index
+  is gone. *Trigger*: a consumer that needs to drop or rebuild one. *Small (the
+  slot table compacts as DROP COLUMN already does it).*
 - **Outside a transaction, a multi-row statement refused part-way keeps what
   it did** (v1.16.2, by design for now). A multi-row UPDATE or DELETE that
-  meets a refused allocation or write keeps the rows it reached, and an ALTER
-  the rows it re-inserted; the database stays consistent and the statement
-  fails, but autocommit has no undo. Inside a transaction COMMIT rolls such a
+  meets a refused allocation or a failed write keeps the rows it reached, and
+  an ALTER the rows it re-inserted; the statement fails and the file keeps a
+  well-formed free list and readable values (since v1.17.0 a failed *write* is
+  reported too), but autocommit has no undo — after a failed write an index can
+  disagree with its rows: the primary until `CREATE INDEX` rebuilds it, a named
+  one until an ALTER ADD / DROP COLUMN does. Inside a transaction COMMIT rolls such a
   statement back. Running each autocommit statement under the WAL would make
   it atomic, at the cost of the WAL's syncs. *Trigger*: a consumer that needs
   autocommit statements all-or-nothing under memory or disk pressure.
@@ -292,7 +367,9 @@ are **not scheduled**. Each states the trigger that would move it.
   *Trigger*: a consumer doing `LIMIT` over a large unindexed scan. *Medium.*
 - **WAL dedup scan is O(n) per page, O(n²) per transaction** (`wal.cyr`). Fine at
   realistic transaction sizes now that the list grows unbounded; a hash set would
-  fix it. *Trigger*: a consumer running very large transactions. *Medium.*
+  fix it. ⚠ Its trigger has fired: sit's open request
+  [`requests/2026-10-30-sit-transaction-syncs-per-page.md`](requests/2026-10-30-sit-transaction-syncs-per-page.md)
+  is a very large transaction; it belongs with that request's work. *Medium.*
 - **Cross-process page-cache coherence has no automated gate.** The multi-process
   invariants in the suite are probed from a second open file description — exact
   for `flock`, but it does not exercise a second process's cache. *Trigger*: a
@@ -330,12 +407,15 @@ built for Windows by cyrius 6.7.12 and run on Windows hardware (cass). At
 v1.16.4 the suite ran on cass again (1,565 / 1,565) and on macOS (ecb, ach),
 built by the cyrius 6.7.14 release tree; at v1.16.5 every harness ran on ecb,
 ach, cass and pi, built by cyrius 6.7.15 lane trees, with no failure. v1.16.6
-re-ran the suite under `qemu-aarch64` only (2,075 / 2,075).
+re-ran the suite under `qemu-aarch64` only (2,075 / 2,075). v1.17.0 (cyrius 6.7.18):
+every build row re-run, warning-free; under `qemu-aarch64` the suite 2,224 / 2,224,
+the no-`patra_init` test 24 / 24, 8/8 fuzz, 3/3 programs; the suite built for
+Windows under wine on the verification host, 2,108 / 2,108 and 24 / 24.
 
 | Target | Built | Run | Flush | Writers serialized | WAL recovery (open and every statement) | `O_NOFOLLOW` |
 |---|---|---|---|---|---|---|
 | Linux x86_64 | CI | CI, full suite | fdatasync | yes (blocking `flock`) | yes | enforced |
-| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6, the pin): 2,075 / 2,075, 18 / 18 | fdatasync | yes | yes | enforced |
+| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6): 2,075 / 2,075, 18 / 18; under `qemu-aarch64` (1.17.0, the 6.7.18 pin): the suite 2,224 / 2,224, 24 / 24, 8/8 fuzz, 3/3 programs | fdatasync | yes | yes | enforced |
 | macOS x86_64 / arm64 | by hand (`CYRIUS_MACHO=1` / `CYRIUS_MACHO_ARM=1` to `cycc` / `cycc_aarch64`) | on ach and ecb: the suite at 1.16.4 (cyrius 6.7.14 release tree), 1,566 / 1,567, one fixture row; every harness at 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,675 / 1,675, the no-`patra_init` test, raw-include, 8/8 fuzz, 3/3 programs, the benchmark | fdatasync (BSD 187) | yes (BSD `flock`) | yes | enforced |
 | agnos x86_64 | by hand (`--agnos`) | **not run** | whole-filesystem sync | yes on agnos ≥ 1.57.7 (`flock`#59 waits); ⚠ **no** before | yes | bridged to `AO_NOFOLLOW` (cyrius 6.6.4) |
 | Windows (PE) | by hand (`--win`) | the suite on cass: 1.16.3 built by cyrius 6.7.12, 1,556 / 1,565; 1.16.4 built by the cyrius 6.7.14 release tree, 1,565 / 1,565; 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,672 / 1,672, the no-`patra_init` test 18 / 18, raw-include 6 / 6, 8/8 fuzz, 3/3 programs, the benchmark | `FlushFileBuffers` (cyrius 6.6.9) | ⛔ **no** before cyrius 6.7.12; from 6.7.12 `LockFileEx`, ⚠ but before 6.7.13 a waiting handle can write mid-transaction | ⛔ **never** before cyrius 6.7.12; yes from 6.7.12 | enforced (cyrius 6.6.9) |
@@ -367,8 +447,8 @@ Durability there is weaker than on Linux.
     and the database-identity assignment never run — `patra_open` takes them
     only under a non-blocking exclusive flock, statements only when their flock
     call succeeds — so a transaction interrupted by a crash stays partly
-    applied, and the next `BEGIN`'s `O_TRUNC` discards its WAL. The pin, 6.7.10,
-    is such a cyrius. From 6.7.12 `xflock` is `LockFileEx` on one sentinel byte:
+    applied, and the next `BEGIN`'s `O_TRUNC` discards its WAL. The pin was such
+    a cyrius (6.7.10) until v1.17.0; it is now 6.7.18. From 6.7.12 `xflock` is `LockFileEx` on one sentinel byte:
     a blocking lock waits and a contended `LOCK_NB` is -11 (both measured on
     cass), recovery runs under it, and since 1.16.3 `patra_open` reads -11 as
     contended (the contended-open row passes on cass).
@@ -383,8 +463,9 @@ Durability there is weaker than on Linux.
     (`test_open_flags`), and the WAL open refuses a planted symlink
     (`test_wal_symlink_refused`).
 
-  **Treat patra on Windows as single-writer** when it is built by the pin
-  (6.7.10: no locking, no recovery). Built by cyrius 6.7.12 or later it has
+  **Treat patra on Windows as single-writer** when it is built by a cyrius
+  before 6.7.12 (no locking, no recovery; the pin was 6.7.10 until v1.17.0).
+  Built by cyrius 6.7.12 or later — the pin, 6.7.18, is — it has
   flushes and crash recovery, and from 6.7.13 a writer waiting on another
   handle no longer runs inside a transaction (the suite's two-handle row passes
   on cass, v1.16.4).
@@ -397,13 +478,14 @@ Durability there is weaker than on Linux.
   by patra.** ⚠ Since 1.16.0 the statement-level recovery leans on the lock
   too: on an agnos older than 1.57.7, a process whose `BEGIN` did not get its
   lock could have its live WAL replayed by another.
-- **macOS.** Both Mach-O targets compile warning-free under 6.7.10 (v1.16.1);
+- **macOS.** Both Mach-O targets compile warning-free under 6.7.18 (v1.17.0) and 6.7.10 (v1.16.1);
   under 6.6.x they carried stdlib-sourced "not routed" warnings
   (`thread_local.cyr`'s 158 on x86; five on arm64 that `lib/syscalls.cyr` alone
   reproduces). 1.15.0 fixed two macOS defects by
   inspection: a new database could not be created, and a WAL was not truncated.
-  It also moved database identity and WAL salts onto the CSPRNG. **None of it
-  has been run on a Mac**, so "macOS works" is an inference until someone does.
+  It also moved database identity and WAL salts onto the CSPRNG. Until v1.16.4
+  none of it had been run on a Mac; the cyrius lanes ran the suite on ecb and
+  ach at v1.16.4 and v1.16.5 (the table above). v1.17.0 is cross-built only.
 - **aarch64 is verified by hand, not gated.** Before 1.15.0 most of the
   harnesses did not compile for it; now all pass under `qemu-aarch64`, but CI
   runs x86_64 only. A CI step doing the same under qemu-user is cheap.

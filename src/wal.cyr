@@ -266,7 +266,7 @@ fn _wal_hash(pg, page_data, salt1, salt2): i64 {
 
 # Begin WAL logging for a transaction
 fn wal_start(db_fd, wal_path, dbid): i64 {
-    var wfd = file_open(wal_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | _wal_open_nb(), 420);
+    var wfd = file_open(wal_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 384);
     # file_open (io): portable — bridges agnos's namelen + AO_* flag ABI. The
     # base flags were the x86_64 number 578 until 1.15.0, which on Darwin
     # decodes without O_TRUNC; see the note above _pt_file_create.
@@ -288,6 +288,11 @@ fn wal_start(db_fd, wal_path, dbid): i64 {
         sys_close(wfd);
         return PATRA_ERR_IO;
     }
+    # 1.17.0: created 0600 (it was 0644 — page images readable by every user on
+    # the host), then given exactly its database's permission bits where the
+    # target can tell them, before a byte is written (file.cyr _pt_match_mode).
+    # A leftover WAL that O_TRUNC reused is set the same way. (issue 2026-11-05)
+    _pt_match_mode(db_fd, wfd);
 
     # 1.14.0: claim a slot keyed by this database's fd. A second transaction on
     # the SAME fd is a caller error (patra_begin already returns early when
@@ -431,11 +436,23 @@ fn _wal_log_page_inner(db_fd, page_num): i64 {
         _pt_free(buf);
         return PATRA_ERR_IO;
     }
-    var nr = sys_read(db_fd, buf + 8, PAGE_SIZE);
-    # A short/failed read means the page is past EOF (freshly allocated); the
-    # zero-filled buffer is the correct before-image for a page that did not
-    # exist, and rollback restoring zeros is right.
-    if (nr < 0) { nr = 0; }
+    var nr = _pt_read(db_fd, buf + 8, PAGE_SIZE);
+    # A SHORT read is a page at or past the old end of file (freshly
+    # allocated): the zero-filled buffer is the correct before-image for a page
+    # that did not exist, and rollback restoring zeros is right.
+    #
+    # A FAILED read is not that (1.17.0). It is a page that exists and whose
+    # contents are unknown, and zeros are not its before-image: logged as one,
+    # the record verified, and a rollback or crash recovery wrote zeros over the
+    # live page — over the header, a database that would not open. It cannot be
+    # logged, so it is refused like any record that cannot be: wal_log_page
+    # marks the transaction, page_write does not modify the page, and COMMIT
+    # rolls back. (issue 2026-10-31, from majra 2.12.3: EIO on a failing disk,
+    # or EFAULT from qemu-user's page_check_range race, both seen in the field)
+    if (nr < 0) {
+        _pt_free(buf);
+        return PATRA_ERR_IO;
+    }
     store64(buf + 8 + PAGE_SIZE,
       _wal_hash(page_num, buf + 8, load64(slot + WS_SALT1), load64(slot + WS_SALT2)));
     if (sys_write(wfd, buf, WAL_REC_SZ) != WAL_REC_SZ) {
@@ -684,7 +701,7 @@ fn _wal_open_nb(): i64 {
 }
 
 fn wal_exists(wal_path): i64 {
-    var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb(), 0);
+    var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 0);
     if (wfd < 0) { return 0; }
     sys_close(wfd);
     return 1;
@@ -724,7 +741,7 @@ fn wal_recover(db_fd, wal_path, dbid, pgcount): i64 {
     # feeds attacker-chosen pages to the replay and deletes the link. The
     # v4 dbid binding is the real defence against a foreign WAL; this closes
     # the path-level half.
-    var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb(), 0);
+    var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 0);
     if (wfd < 0) { return WAL_RECOVER_NONE; }
     # 1.14.0: recovery has no transaction slot, so it verifies into its own
     # 3-word scratch (salt1, salt2, dbid) rather than into module globals.

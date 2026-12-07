@@ -30,6 +30,16 @@ fn main() {
     assert_eq(patra_initialized(), 0, "patra_initialized is 0 before patra_init");
     assert_eq(patra_open(_upath), 0, "patra_open refuses");
     assert_eq(file_exists(_upath), 0, "and creates no file");
+    # 1.17.0 review: a write call on the 0 handle patra_open returned must
+    # answer PATRA_ERR_IO, not touch the per-thread failed-write record — this
+    # process has no TLS block yet, and that store faulted.
+    test_group("the write entry points on a 0 handle, without patra_init");
+    assert_eq(patra_exec(0, "INSERT INTO t VALUES (1)"), PATRA_ERR_IO, "patra_exec");
+    assert_eq(patra_exec_prepared(0, 0), PATRA_ERR_IO, "patra_exec_prepared");
+    assert_eq(patra_insert_returning(0, 0, 0), PATRA_ERR_IO, "patra_insert_returning");
+    assert_eq(patra_exec_returning(0, 0, 0), PATRA_ERR_IO, "patra_exec_returning");
+    assert_eq(patra_insert_row(0, "t", 1, 0, 0, 0, 0, 0, 0, 0), PATRA_ERR_IO, "patra_insert_row");
+    assert_eq(patra_insert_row_or_ignore(0, "t", 1, 0, 0, 0, 0, 0, 0, 0), PATRA_ERR_IO, "patra_insert_row_or_ignore");
 
     # Stage 2: a TLS block, but no patra_init — the page slab would now
     # resolve, and the fault moved on to pc_register's mutex_lock(_pc_mtx).

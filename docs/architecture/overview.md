@@ -7,7 +7,7 @@
 
 Offset    Size     Content
 0         4        Magic: "PTRA"
-4         4        Version: 1
+4         4        Version: 1, or 2 once a table has a named index (v1.17.0)
 8         8        Page count
 16        8        Free list head (page number, 0 = none)
 24        8        Table count
@@ -118,6 +118,27 @@ collisions are correctness-neutral (only a small probe cost). This is what lets
 as INT keys. TEXT / BYTES columns are **not** indexable (variable-length, no
 fixed slot to hash).
 
+**Named indexes (v1.17.0, [ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)).**
+A table has one *primary* index — `SCH_IDX_COL` / `SCH_IDX_ROOT` at schema-page
+offsets 4080 / 4088, set by the auto-index on the first INT column or by
+`CREATE INDEX ON t (c)`, replaced by a second such statement, and the one
+`INSERT OR IGNORE` probes — and up to seven *named* ones, `CREATE INDEX name ON
+t (c)`, in a table at schema-page offsets 3592 (count) and 3600 (48-byte entries:
+a 32-byte name, the column, the root). Every write maintains every index; the
+code numbers them as *slots* (`_ix_*`, table.cyr: slot 0 the primary). A named
+entry with root 0 is one an ALTER could not rebuild: kept, unused, rebuilt by
+`CREATE INDEX` of its name. A file in which any table has a named index is
+header version 2, which patra before 1.17.0 refuses.
+
+**Ordered index walk (v1.17.0).** `ORDER BY c … LIMIT n`, `c` an indexed INT
+column, walks `c`'s index in the ORDER BY's direction, evaluating the WHERE on
+each row, and stops once `n` rows matched and the key moved past the last
+match's (ties at the limit are kept, so the sort and LIMIT after it are exact).
+It is planned only when the equality / range lookup declines (`_idx_plan`: no
+indexed condition, 1,024 refs or more, or 128 or more covering half the table),
+and gives up — the query scans — after reading half the pages a scan would plus
+32 (`_ord_plan`, lib.cyr).
+
 ## SQL Pipeline
 
 ```
@@ -222,9 +243,11 @@ now gets a WAL record of its own via a sentinel key (`WAL_HDR_PAGE = -1` →
 file offset 0, since page N lives at `PAGE_SIZE + N*PAGE_SIZE` and offset 0 has
 no page number) — without it, `BEGIN; DELETE; ROLLBACK` restored the rows but
 left `TBL_NROWS` decremented. The WAL's dedup list **grows** rather than capping
-at 64: refusing the write instead was tried and is not viable, because callers
-ignore `page_write`'s return and a failed `page_alloc` leaves a garbage page
-whose `DP_NEXT` spins `tbl_insert`'s tail-walk.
+at 64: refusing the write instead was tried (1.13.4) and was not viable then,
+because callers ignored `page_write`'s return and a failed `page_alloc` left a
+garbage page whose `DP_NEXT` spun `tbl_insert`'s tail-walk. Since v1.17.0 no
+statement ignores a failed page write (architecture note 005), but growing the
+list is still the right answer: a transaction should not fail for its size.
 
 **A WAL belongs to a database (v1.13.8).** `HDR_DBID` (header reserved region,
 assigned on first open) is carried in the WAL header — **format v4**,
