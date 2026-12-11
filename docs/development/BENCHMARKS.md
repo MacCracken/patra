@@ -1,22 +1,23 @@
 # Patra Benchmarks
 
-Run with `cyrius bench tests/bcyr/patra.bcyr`. Numbers below were captured on
-**2026-05-21 against patra v1.9.5 with cyrius 6.0.1** on Linux 7.0 / btrfs /
-NVMe / x86-64 (re-baselined from the 2026-04-24 / v1.8.1 / cyrius 5.6.39
-table at the cyrius 6.0 toolchain bump — see [Re-baseline notes](#re-baseline-notes-2026-05-21)
-for delta context). Treat them as orders-of-magnitude indicators, not precise
-hardware specs — re-run on your own box to compare.
+Run with `cyrius bench tests/bcyr/patra.bcyr`. The table below was captured on
+**2026-12-11, patra v1.17.1 beside v1.17.0, both built by cyrius 6.7.18**, on
+Linux 7.3 / ext4 / SSD / x86-64: 12 runs of each, interleaved, the best of the 12
+(the host was shared, load 6 – 13, and a minimum is what load cannot inflate).
+Treat the figures as orders of magnitude, not hardware specs — re-run on your own
+box to compare. Databases live under `/tmp` (tmpfs, where `fdatasync` is free)
+except the group-commit rows and `insert_2k_in_txn`, which use a real disk.
 
-Benches under `/tmp` (tmpfs, fdatasync is a no-op) are noted explicitly.
-The group-commit comparison uses a real-disk path (`./bench_groupcommit.patra`,
-btrfs/NVMe under the repo) to avoid hiding the win.
-
-> **Currency note (updated 2026-12-07, v1.17.0).** The bulk of this table is
-> still the v1.9.5 / cyrius 6.0.1 baseline. Patra is now at **v1.17.0** (cyrius
-> pin **6.7.18**) and the suite stands at **46 benchmarks** (`insert_2k_in_txn`
-> added at v1.14.0; `select_point_10k` and `update_point_10k` at v1.16.0;
-> `insert_1k_named_idx`, `listing_10k_limit51_scope_idx` and
-> `listing_10k_limit51_named_idx` at v1.17.0).
+> **History, newest first.** What each release measured when it shipped. v1.17.1 replaced the per-area
+> tables that stood here since v1.9.5 / cyrius 6.0.1 with the one table below; the suite stands at **46
+> benchmarks** (`insert_2k_in_txn` added at v1.14.0; `select_point_10k` and `update_point_10k` at v1.16.0;
+> `insert_1k_named_idx`, `listing_10k_limit51_scope_idx` and `listing_10k_limit51_named_idx` at v1.17.0).
+>
+> - **v1.17.1: 43 rows level or faster, three slower.** `jsonl_append_1k` 2.8 → 3.2 µs is real — an append
+>   now checks that the last line is whole, one more system call; `jsonl_read_1k` +5 % and `delete_50` +1 % are
+>   within the spread. Most of the gain is clearing and copying pages and rows eight bytes at a time
+>   (`_pt_zero` / `_pt_copy`): the stdlib's `memset` / `memcpy` are byte loops, and one 4 KB clear cost 110,000
+>   instructions. Instructions per operation, and sit's two workloads on a disk, are in CHANGELOG [1.17.1].
 >
 > - **v1.17.0: flat by instruction count; agnostic's listing 306×.** The host sat
 >   at load 25–30 (other sessions) for the whole cut, which inflated every
@@ -125,144 +126,60 @@ btrfs/NVMe under the repo) to avoid hiding the win.
 >   auto-commit benchmark sees it.
 >
 > No hot-path rewrite since v1.8.2 apart from v1.13.1's buffer sizing and
-> v1.13.9's merge sort. A full legacy re-baseline is still deferred (open
-> question #1 in `doc-health.md`) — **it has now slipped past its own trigger
-> more than once**, and the measured-vs-recorded gaps above are what that deferral costs.
+> v1.13.9's merge sort, until v1.17.1, which also did the full re-baseline this note kept deferring.
 
-## SQL parsing
+## The table
 
-| Bench           | Avg    | Notes |
-|-----------------|--------|-------|
-| `sql_tokenize`  | 2µs    | 10k iters; `INSERT INTO users VALUES (42, 'hello world')` |
-| `parse_insert`  | 8µs    | Tokenize + parse |
-| `parse_select`  | 7µs    | Tokenize + parse |
-| `parse_where`   | 9µs    | `WHERE age > 25 AND id < 100` |
-| `parse_update`  | 9µs    | |
-| `parse_like`    | 9µs    | `WHERE name LIKE '%ab_cd%'` |
+| Benchmark | 1.17.0 | 1.17.1 | | |
+|---|---:|---:|---:|---|
+| `sql_tokenize` | 1.4 µs | 626 ns | 2.30× | `INSERT INTO users VALUES (42, 'hello world')` |
+| `parse_insert` | 7.5 µs | 1.4 µs | 5.25× | tokenize + parse |
+| `parse_select` | 7.2 µs | 1.1 µs | 6.80× |  |
+| `parse_where` | 9.6 µs | 1.7 µs | 5.72× | `WHERE age > 25 AND id < 100` |
+| `parse_update` | 9.7 µs | 1.6 µs | 5.95× |  |
+| `parse_like` | 9.1 µs | 1.4 µs | 6.38× | `WHERE name LIKE '%ab_cd%'` |
+| `row_encode_2col` | 781 ns | 443 ns | 1.76× | INT + STR |
+| `page_alloc_1k` | 8.6 µs | 3.5 µs | 2.45× | no free-list reuse |
+| `insert_1k` | 26.1 µs | 17.1 µs | 1.53× | per insert |
+| `select_1k` | 1.02 ms | 267.5 µs | 3.83× | scan of 1,000 rows, 2 columns |
+| `select_where_1k` | 1.11 ms | 324.2 µs | 3.43× | scan + WHERE |
+| `update_where` | 635.6 µs | 320.4 µs | 1.98× | `UPDATE … WHERE id = 1`, no index |
+| `delete_50` | 147.1 µs | 149.2 µs | 0.99× | `DELETE FROM del` |
+| `roundtrip` | 223.6 µs | 146.9 µs | 1.52× | open, 2 inserts, select, update, delete, close |
+| `jsonl_append_1k` | 2.8 µs | 3.2 µs | 0.87× | per line; one more system call since 1.17.1 |
+| `jsonl_read_1k` | 55.0 µs | 57.6 µs | 0.95× | 1,000 lines |
+| `btree_insert_1k` | 5.1 µs | 3.8 µs | 1.33× | per key |
+| `btree_search_1k` | 2.4 µs | 2.4 µs | 1.01× | per lookup |
+| `select_idx_eq_500` | 567.9 µs | 173.1 µs | 3.28× | all 500 rows match: the index is given up for a scan |
+| `select_scan_500` | 524.2 µs | 137.1 µs | 3.82× | the same without an index |
+| `select_idx_eq_unique_500` | 27.4 µs | 19.2 µs | 1.43× | one row of 500 |
+| `select_idx_range_400_of_2000` | 469.8 µs | 170.4 µs | 2.76× | range, 400 of 2,000 rows |
+| `select_idx_500_tombstones` | 26.7 µs | 19.2 µs | 1.39× | after 500 deletes |
+| `select_idx_500_vacuumed` | 27.2 µs | 19.1 µs | 1.43× | the same after VACUUM |
+| `order_by_200` | 52.0 µs | 23.9 µs | 2.17× | 200 rows, one key |
+| `bytes_insert_2kb` | 32.3 µs | 17.1 µs | 1.89× | `patra_insert_row` |
+| `bytes_read_2kb` | 3.3 µs | 240 ns | 13.83× | from the result set |
+| `dedup_select_then_insert_500` | 27.7 µs | 20.1 µs | 1.38× | the workaround `OR IGNORE` replaced |
+| `dedup_insert_or_ignore_500` | 19.3 µs | 12.4 µs | 1.55× | INT key |
+| `dedup_select_then_insert_row_500` | 30.8 µs | 22.3 µs | 1.38× | BYTES row, the workaround |
+| `dedup_insert_row_or_ignore_500` | 11.7 µs | 10.8 µs | 1.09× | BYTES row, key probed before the chain is written |
+| `str_dedup_insert_or_ignore_500` | 21.2 µs | 13.2 µs | 1.60× | STR key |
+| `select_str_idx_eq_500` | 27.7 µs | 19.9 µs | 1.39× | hashed key, verified on a hit |
+| `select_str_scan_500` | 345.8 µs | 69.2 µs | 5.00× | the same without an index |
+| `insert_500_sync_full` | 922.1 µs | 917.2 µs | 1.01× | real disk; one `fdatasync` per statement |
+| `insert_500_sync_batch` | 54.2 µs | 47.6 µs | 1.14× | real disk; one per 64 writes: 19× FULL |
+| `insert_2k_in_txn` | 90.0 µs | 19.5 µs | 4.62× | real disk; one transaction, two STR and an index |
+| `insert_1k_exec` | 26.4 µs | 17.3 µs | 1.53× | `patra_exec` |
+| `insert_1k_prepared` | 21.1 µs | 16.3 µs | 1.29× | `patra_exec_prepared` |
+| `select_point_10k` | 27.1 µs | 18.5 µs | 1.47× | one row of 10,000 by index |
+| `update_point_10k` | 21.6 µs | 12.5 µs | 1.72× | the same, `UPDATE` |
+| `read_scan_4t_par` | 147.8 µs | 58.3 µs | 2.53× | 4 threads, a handle each, 500 rows; per scan |
+| `read_scan_4t_cached` | 471.3 µs | 86.6 µs | 5.44× | the same with the opt-in page cache, which its lock makes slower on cached data ([ADR-0003](../adr/0003-opt-in-page-cache.md)) |
+| `insert_1k_named_idx` | 32.7 µs | 22.6 µs | 1.45× | a primary and a named index |
+| `listing_10k_limit51_scope_idx` | 62.26 ms | 12.82 ms | 4.85× | newest 51 of 10,000, scope index only |
+| `listing_10k_limit51_named_idx` | 351.7 µs | 205.5 µs | 1.71× | the same, walking a named index |
 
-## Row encoding
-
-| Bench             | Avg    | Notes |
-|-------------------|--------|-------|
-| `row_encode_2col` | 714ns  | 1M iters; INT + 256-byte STR |
-
-## Page allocator
-
-| Bench           | Avg    | Notes |
-|-----------------|--------|-------|
-| `page_alloc_1k` | 7µs    | 4KB page allocate, no free-list reuse |
-
-## INSERT / SELECT / UPDATE / DELETE
-
-| Bench             | Avg    | Notes |
-|-------------------|--------|-------|
-| `insert_1k`       | 20µs   | tmpfs; FULL sync mode |
-| `select_1k`       | 928µs  | Full scan, 1000 rows, 2 cols |
-| `select_where_1k` | 1.18ms | Full scan + WHERE eval |
-| `update_where`    | 600µs  | UPDATE … SET … WHERE id = 1 |
-| `delete_50`       | 180µs  | DELETE FROM del (no WHERE) |
-| `roundtrip`       | 175µs  | open + 2 inserts + select + update + delete + close |
-
-## JSONL
-
-| Bench             | Avg    | Notes |
-|-------------------|--------|-------|
-| `jsonl_append_1k` | 2µs    | tmpfs |
-| `jsonl_read_1k`   | 53µs   | 1000 lines |
-
-## B+ tree
-
-| Bench               | Avg    | Notes |
-|---------------------|--------|-------|
-| `btree_insert_1k`   | 4µs    | 1000 unique keys, no duplicates |
-| `btree_search_1k`   | 2µs    | Point lookup, 100k iters |
-
-## Indexed query plans
-
-| Bench                          | Avg    | Notes |
-|--------------------------------|--------|-------|
-| `select_idx_eq_500`            | 520µs  | All 500 rows have id=1 — overflow fallback fires (planner detects `nrefs * 2 >= nrows` and falls through to scan) |
-| `select_scan_500`              | 473µs  | Same data, no index |
-| `select_idx_eq_unique_500`     | 239µs  | 500 distinct keys; index point lookup. ~2× faster than the dup-heavy case above. |
-| `select_idx_range_400_of_2000` | 1.13ms | Range query returns 400/2000 rows — past the old 256-cap, takes index path |
-| `select_idx_500_tombstones`    | 240µs  | Pre-VACUUM (500 deleted rows), point lookup |
-| `select_idx_500_vacuumed`      | 240µs  | Post-VACUUM, point lookup. Equivalent — VACUUM not load-bearing on this workload |
-| `order_by_200`                 | 40µs   | 200 rows, single ORDER BY |
-
-## BYTES (variable-length binary)
-
-| Bench               | Avg    | Notes |
-|---------------------|--------|-------|
-| `bytes_insert_2kb`  | 27µs   | tmpfs; 2KB blob via `patra_insert_row` |
-| `bytes_read_2kb`    | 5µs    | tmpfs; chain walk + memcpy |
-
-## Dedup workloads (1.7.0 / 1.7.1)
-
-500 conflicting INSERTs against a 500-row indexed table.
-
-| Bench                              | Avg / attempt | Notes |
-|------------------------------------|---------------|-------|
-| `dedup_select_then_insert_500`     | 250µs         | Consumer-side workaround: SELECT WHERE key=…, conditional INSERT |
-| `dedup_insert_or_ignore_500`       | 14µs          | INT-keyed `INSERT OR IGNORE`. **~18× faster** than workaround |
-| `str_dedup_insert_or_ignore_500`   | 15µs          | STR-keyed `INSERT OR IGNORE` (1.7.1 hash + verify). Matches INT |
-| `dedup_select_then_insert_row_500` | 273µs *(1.12.6)* | **BYTES path** workaround: `patra_query` SELECT then conditional `patra_insert_row` |
-| `dedup_insert_row_or_ignore_500`   | 10µs *(1.12.6)*  | **BYTES path** `patra_insert_row_or_ignore` (probe-before-chain). **~26×** faster than the SELECT workaround; beats SQL `OR IGNORE` by skipping tokenize/parse |
-
-## STR-indexed equality (1.7.1)
-
-| Bench                    | Avg    | Notes |
-|--------------------------|--------|-------|
-| `select_str_idx_eq_500`  | 243µs  | Hashed STR key, verify-on-hit |
-| `select_str_scan_500`    | 315µs  | Same data, no index. **~23% faster** with index |
-
-## Prepared statements (1.8.2)
-
-1000 repeated `INSERT INTO pp VALUES (1, 'x')`. Prepared path skips
-tokenize + parse on every call.
-
-| Bench                | Avg / insert | Notes |
-|----------------------|--------------|-------|
-| `insert_1k_exec`     | 20µs         | `patra_exec` — re-tokenizes + re-parses per call |
-| `insert_1k_prepared` | 13µs         | `patra_exec_prepared` — cached parse, **~35% faster** |
-
-The ~7µs saving matches the `parse_insert` cost. The word-at-a-time
-`_stmt_restore` keeps the 4KB snapshot copy from eating the win.
-
-## Read concurrency (1.12.0, yeo-cy-test P2)
-
-4 reader threads × 250 `SELECT * FROM pread` over a 500-row table (1000 scans
-total), per-op = wall-clock / 1000. The serialized baseline was measured on the
-pre-P2 code (read path under the statement lock, query+free app-serialized);
-the parallel number on the shipped code (lock-free reads, connection-per-thread,
-each worker its own handle).
-
-| Bench                  | Avg / scan | Notes |
-|------------------------|-----------:|-------|
-| `read_scan_4t_serial`* | ~514µs     | Pre-P2 baseline: ≈ single-thread `select_scan_500` → 4 threads add nothing, fully serialized. (*Historical — the shipped bench is the parallel form below.) |
-| `read_scan_4t_par`     | ~143µs     | Shipped default: read lock dropped + connection-per-thread → **~3.6× throughput** vs the serialized baseline (4 threads scan in parallel). |
-| `read_scan_4t_cached`  | ~475µs     | Same workload with the **opt-in** page cache enabled (`patra_cache_enable(1)`). **~3.3× SLOWER** than the default — the cache's global mutex re-serializes the readers and its copy-out is redundant with the OS page cache on RAM-resident (tmpfs) data. |
-
-The cache is **OFF by default** for this reason — it only pays off on cold /
-slow-disk read-heavy workloads where avoiding real I/O beats the lock cost (the
-tmpfs bench is the worst case for it). Default-path writes are unregressed
-(`insert_1k` ~21µs, `btree_insert_1k` ~5µs); with the cache on they rise (~56µs /
-~24µs) from per-page evict + copy-out overhead. See
-[ADR 0003](../adr/0003-opt-in-page-cache.md) for the full analysis. (Captured on
-the same Linux/NVMe/x86-64 host as the table above, cyrius 6.2.x; the parallel
-speedup is core-count- and memory-bandwidth-bound — treat as order-of-magnitude.)
-
-## Group commit (1.8.0) — real-disk path
-
-500 single-INSERT exec calls (no explicit BEGIN/COMMIT). `/tmp` (tmpfs) hides
-the win since fdatasync is a no-op there; this bench uses a btrfs/NVMe path.
-
-| Bench                    | Avg / insert | Notes |
-|--------------------------|--------------|-------|
-| `insert_500_sync_full`   | 3.22ms       | FULL mode — fdatasync after every exec |
-| `insert_500_sync_batch`  | 90µs         | BATCH mode — auto-flush every 64 writes + final flush. **~36× faster**. |
-
-Math: 500 inserts × 1 fdatasync at ~3.2ms ≈ 1.6s total for FULL; 500 inserts ×
-~8 fdatasyncs (500/64 + final) ≈ 45ms for BATCH ≈ 90µs/insert amortized.
+`insert_500_sync_full` is the disk's `fdatasync` and nothing else; every other row moves with the code.
 
 ## Perf arc — 1.6.0 → 1.8.1
 
@@ -278,6 +195,8 @@ Four-version sweep that cleared sit's v0.6.4 perf-review punch list.
 | **1.8.2** | Page slab + word-at-a-time `_memeq256` + prepared statements | `insert_1k_prepared`: 13µs vs `insert_1k_exec`: 20µs (~35%). Slab + memeq256 are load-bearing — without them the 4KB stmt snapshot copy + 256-byte STR compares would dominate. |
 
 ## Re-baseline notes (2026-05-21)
+
+*The v1.9.5 tables this section compares against were replaced at v1.17.1; git history has them.*
 
 Re-ran the full 35-bench suite under cyrius 6.0.1 on the v1.9.5 source. Two runs;
 medians taken where noise spanned >5%. Delta versus the 2026-04-24 / v1.8.1 /
@@ -298,9 +217,11 @@ cyrius 5.6.39 table:
 
 - Each bench reports `avg (min/max) [iters]`. `cyrius bench` runs warm-up
   iterations before timing; numbers are wall-clock medians within the run.
+- On a shared host, interleave the builds and compare minima, or count instructions
+  (`perf_event_open`, user space): load cannot inflate either.
 - /tmp is tmpfs on most Linux distributions — `fdatasync` is a no-op there.
-  Group-commit benches use a btrfs/NVMe path (`./bench_groupcommit.patra`) under
-  the repo to avoid hiding the durability cost.
+  Group-commit benches use a path in the working directory (`./bench_groupcommit.patra`)
+  to avoid hiding the durability cost; run them from a real disk.
 - patra has no consumer-facing tuning knobs other than `patra_set_sync_mode`
   (1.8.0). All numbers above are with default mode unless noted.
 - For hardware-bound benches (`insert_500_sync_*`, anything touching real disk),

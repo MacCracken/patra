@@ -1,3 +1,17 @@
+> **SHIPPED v1.17.1 (2026-12-11)** — by the request's "narrower step", taken one further: a page a
+> transaction *adds* to the file is not logged at all. The header that rollback and recovery restore does
+> not count it, so nothing reads it, and `page_alloc` clears it before it is used again; its record was
+> 4 KB of zeros and a sync. What is left is one sync for each page that was in the file at `BEGIN` and
+> that the transaction changes — for an append, the header, the last data page and the index nodes it
+> touches — so 1,000 inserts into sit's table make fewer than 8 WAL syncs where they made about 170.
+> `COMMIT` also syncs the database once instead of twice, and the WAL not at all. Holding a transaction's
+> dirty pages in memory, the request's first suggestion, was not needed for this workload and is recorded
+> in the roadmap for one that rewrites existing pages.
+>
+> sit's table, ext4 on an SSD: 10,000 inserts in one transaction **3,534 → 201 ms**; 1,000, 347 → 34 ms.
+> The dedup scan the request mentions is a hash set now. `test_wal_skips_added_pages` counts the syncs,
+> rolls back, reuses the pages, and kills a process after each of 0 to 39 statements of a transaction.
+
 # A transaction syncs its WAL once per page it touches — OPEN
 
 **Status:** 🟡 **OPEN.**
@@ -7,7 +21,7 @@
 
 ## Summary
 
-Inside a transaction, `wal_log_page` writes each page's before-image to the WAL and `fdatasync`s the WAL before the page may be modified (`src/wal.cyr:450`), once per distinct page. Freshly allocated pages are included: their before-image is zeros, past the old end of file (a *short* read of the page; since patra 1.17.0 a *failed* read is refused and fails the transaction rather than being logged as zeros — `issues/archive/2026-10-31-wal-before-image-read-error-logged-as-zeros.md`). The comment at that line notes the bound: "at most one sync per distinct page per transaction". That is correct: it is the write-ahead property the 1.13.4 fix restored.
+Inside a transaction, `wal_log_page` writes each page's before-image to the WAL and `fdatasync`s the WAL before the page may be modified (`src/wal.cyr:450`), once per distinct page. Freshly allocated pages are included: their before-image is zeros, past the old end of file (a *short* read of the page; since patra 1.17.0 a *failed* read is refused and fails the transaction rather than being logged as zeros — `../../issues/archive/2026-10-31-wal-before-image-read-error-logged-as-zeros.md`). The comment at that line notes the bound: "at most one sync per distinct page per transaction". That is correct: it is the write-ahead property the 1.13.4 fix restored.
 
 But the number of distinct pages grows with the transaction, so a large transaction costs about one sync per page. A `STR` column stores 256 bytes per string, so a table like sit's index fits about seven rows to a 4 KiB page. 10,000 rows fill about 1,660 pages, and one transaction that inserts them makes about as many syncs.
 

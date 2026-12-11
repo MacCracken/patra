@@ -35,8 +35,9 @@
 #    slot ever holds a given page; _pc_evict zeroes ALL matches defensively.
 #  - COHERENCE is the engine's job (page.cyr / lib.cyr), not this module's:
 #    invalidate-on-write (_pc_evict in page_write/page_free) keeps the cache in
-#    step with disk same-process; the HDR_COMMITGEN gate (_pc_check) flushes on
-#    any cross-handle/cross-process commit. This module is the mechanism only.
+#    step with disk same-process; the HDR_COMMITGEN gate (_pc_check) drops a
+#    database's pages on any cross-handle/cross-process commit to it. This module
+#    is the mechanism only.
 
 # OPT-IN (v1.12.0). The cache is OFF by default and every entry point short-
 # circuits on _pc_on == 0 (a single flag load — no mutex, no memcpy), so the
@@ -56,7 +57,6 @@ var _pc_on = 0;     # master switch: 0 = disabled (default), 1 = enabled
 var _pc_keys = 0;   # alloc(PC_CAP*8): page number per slot, 0 = empty
 var _pc_owns = 0;   # alloc(PC_CAP*8): owning database id per slot (1.14.0)
 var _pc_bufs = 0;   # alloc(PC_CAP*8): pointer to a PAGE_SIZE buffer per slot
-var _pc_gen = 0;    # generation the whole cache is coherent with
 var _pc_mtx = 0;    # mutex cell (lib/sync.cyr)
 
 # ── fd -> database identity (1.14.0) ──────────────
@@ -80,9 +80,31 @@ var _pc_mtx = 0;    # mutex cell (lib/sync.cyr)
 # consumer on a large machine could exhaust it. Overflow is now reported rather
 # than silent (see pc_register's caller), and _pc_evict fails open regardless,
 # so exhausting it costs cache effectiveness and never correctness.
+#
+# 1.17.1: each entry also holds the commit generation its database's cached
+# pages are coherent with, and a hash of the path it was opened by.
+#
+# ⚠ The generation was ONE global for the whole cache, though every database
+# counts its own. With two open, a commit to B through this process relabelled
+# the cache with B's generation; if another process had meanwhile moved A to
+# the same number, A's next statement found the label current and went on
+# serving A's old pages — and an UPDATE then wrote them back over the other
+# process's commit. Generations start at 0 in every file, so the numbers do
+# meet. Now a commit or a check concerns the pages of one database only.
+#
+# ⚠ A copy of a database (`cp a.patra b.patra`) has the same HDR_DBID. Both open
+# in one process were one database to the cache: each served the other's pages,
+# and a write landed in the wrong file. A second path for an identity already
+# registered is refused one, and an unidentified handle never reads the cache
+# and flushes it when it writes (_pc_evict). The same file opened by two
+# spellings of its path loses the cache on the second, never correctness.
+# (patra has no portable way to ask two descriptors whether they are one file:
+# the stdlib's Stat enum names no device or inode.)
 enum PcReg { PCR_MAX = 256; }
 var _pc_reg_fd = 0;
 var _pc_reg_id = 0;
+var _pc_reg_gen = 0;
+var _pc_reg_path = 0;
 
 # 1.16.0: both allocations are checked, and nothing is published unless both
 # succeed. They were not, so a refused alloc() stored through null on the first
@@ -93,46 +115,72 @@ fn _pc_reg_init(): i64 {
     if (_pc_reg_fd != 0) { return PATRA_OK; }
     var f = alloc(PCR_MAX * 8);
     var d = alloc(PCR_MAX * 8);
+    var g = alloc(PCR_MAX * 8);
+    var h = alloc(PCR_MAX * 8);
     if (f == 0) { return PATRA_ERR_IO; }
     if (d == 0) { return PATRA_ERR_IO; }
+    if (g == 0) { return PATRA_ERR_IO; }
+    if (h == 0) { return PATRA_ERR_IO; }
     for (var i = 0; i < PCR_MAX; i = i + 1) {
         store64(f + i * 8, 0 - 1);
         store64(d + i * 8, 0);
+        store64(g + i * 8, 0 - 1);
+        store64(h + i * 8, 0);
     }
+    _pc_reg_path = h;
+    _pc_reg_gen = g;
     _pc_reg_id = d;
     _pc_reg_fd = f;
     return PATRA_OK;
 }
 
-# Associate an open database fd with its HDR_DBID. Called from patra_open.
-fn pc_register(fd, dbid): i64 {
+# The hash of a database's path its registry entry keeps. Never 0.
+fn _pc_path_hash(path): i64 {
+    if (path == 0) { return 1; }
+    var h = 5381;
+    var i = 0;
+    while (load8(path + i) != 0) { h = h * 33 + load8(path + i); i = i + 1; }
+    if (h == 0) { h = 1; }
+    return h;
+}
+
+# Associate an open database fd, opened by `path`, with its HDR_DBID. Called
+# from patra_open and when a first writer assigns the id. 1 when registered; 0
+# when the handle must go without the cache: no id, a full registry, or an id
+# another path already holds (see above).
+fn pc_register(fd, dbid, path): i64 {
     if (_pc_reg_init() != PATRA_OK) { return 0; }
     if (fd < 0) { return 0; }
     if (dbid == 0) { return 0; }
+    var ph = _pc_path_hash(path);
     # Under _pc_mtx: patra_open / patra_close run on worker threads in the
     # connection-per-thread model, so registering and unregistering race each
     # other and race _pc_dbid on the read path.
     mutex_lock(_pc_mtx);
-    var done = 0;
-    # Reuse an existing entry for this fd rather than shadowing it. _pc_dbid
+    # One entry per fd: reuse this fd's, else the first free one. _pc_dbid
     # returns the FIRST match, so a duplicate would hide the newer identity —
     # one missed unregister away from handing a new database a closed one's id.
+    var at = 0 - 1;
+    var free = 0 - 1;
+    var gen = 0 - 1;         # no page of this id is trusted until its first check
+    var clash = 0;
     for (var i = 0; i < PCR_MAX; i = i + 1) {
-        if (done == 0) {
-            if (load64(_pc_reg_fd + i * 8) == fd) {
-                store64(_pc_reg_id + i * 8, dbid);
-                done = 1;
-            }
+        var rf = load64(_pc_reg_fd + i * 8);
+        if (rf == fd) { at = i; }
+        elif (rf < 0) { if (free < 0) { free = i; } }
+        elif (load64(_pc_reg_id + i * 8) == dbid) {
+            if (load64(_pc_reg_path + i * 8) != ph) { clash = 1; }
+            else { gen = load64(_pc_reg_gen + i * 8); }
         }
     }
-    for (var i = 0; i < PCR_MAX; i = i + 1) {
-        if (done == 0) {
-            if (load64(_pc_reg_fd + i * 8) < 0) {
-                store64(_pc_reg_id + i * 8, dbid);
-                store64(_pc_reg_fd + i * 8, fd);
-                done = 1;
-            }
-        }
+    if (at < 0) { at = free; }
+    var done = 0;
+    if (clash == 0 && at >= 0) {
+        store64(_pc_reg_id + at * 8, dbid);
+        store64(_pc_reg_gen + at * 8, gen);
+        store64(_pc_reg_path + at * 8, ph);
+        store64(_pc_reg_fd + at * 8, fd);
+        done = 1;
     }
     mutex_unlock(_pc_mtx);
     return done;
@@ -157,13 +205,19 @@ fn pc_unregister(fd): i64 {
 fn _pc_dbid(fd): i64 {
     if (_pc_reg_fd == 0) { return 0; }
     if (fd < 0) { return 0; }
-    var found = 0;
     for (var i = 0; i < PCR_MAX; i = i + 1) {
-        if (found == 0) {
-            if (load64(_pc_reg_fd + i * 8) == fd) { found = load64(_pc_reg_id + i * 8); }
-        }
+        if (load64(_pc_reg_fd + i * 8) == fd) { return load64(_pc_reg_id + i * 8); }
     }
-    return found;
+    return 0;
+}
+
+# Label every entry of database `dbid` coherent with generation `g`. Caller
+# holds _pc_mtx.
+fn _pc_label(dbid, g): i64 {
+    for (var i = 0; i < PCR_MAX; i = i + 1) {
+        if (load64(_pc_reg_id + i * 8) == dbid) { store64(_pc_reg_gen + i * 8, g); }
+    }
+    return 0;
 }
 
 # Knuth multiplicative hash, masked to PC_CAP-1. The product may overflow i64
@@ -178,7 +232,6 @@ fn _pc_hash(dbid, num): i64 {
 # allocate nothing.
 fn _pc_init(): i64 {
     _pc_on = 0;
-    _pc_gen = 0;
     if (_pc_mtx == 0) { _pc_mtx = mutex_new(); }
     return 0;
 }
@@ -250,8 +303,7 @@ fn patra_cache_enable(on): i64 {
         mutex_unlock(_pc_mtx);
         return ar;
     }
-    memset(_pc_keys, 0, PC_CAP * 8);
-    _pc_gen = 0;
+    _pt_zero(_pc_keys, PC_CAP * 8);
     _pc_on = 1;
     mutex_unlock(_pc_mtx);
     return PATRA_OK;
@@ -278,7 +330,7 @@ fn _pc_get(fd, num, buf): i64 {
         var slot = (h + i) & (PC_CAP - 1);
         if (load64(_pc_keys + slot * 8) == num) {
             if (load64(_pc_owns + slot * 8) == dbid) {
-                memcpy(buf, load64(_pc_bufs + slot * 8), PAGE_SIZE);
+                _pt_copy(buf, load64(_pc_bufs + slot * 8), PAGE_SIZE);
                 hit = 1;
             }
         }
@@ -315,7 +367,7 @@ fn _pc_put(fd, num, buf): i64 {
     }
     if (target < 0) { target = empty; }
     if (target < 0) { target = h; }
-    memcpy(load64(_pc_bufs + target * 8), buf, PAGE_SIZE);
+    _pt_copy(load64(_pc_bufs + target * 8), buf, PAGE_SIZE);
     store64(_pc_owns + target * 8, dbid);
     store64(_pc_keys + target * 8, num);
     mutex_unlock(_pc_mtx);
@@ -338,15 +390,15 @@ fn _pc_evict(fd, num): i64 {
     # a defect introduced by the 1.14.0 re-keying itself: an unregistered handle
     # would mutate pages while every REGISTERED handle on the same database kept
     # serving the pre-write bytes from the shared cache. The generation gate does
-    # not save it — _pc_set_gen is process-global, so the unregistered writer's
-    # own commit relabels the whole cache with the new generation and the reader's
-    # _pc_check finds nothing to flush. A registered reader then read-modify-
-    # writes the stale 4 KB page back, destroying the committed change for good.
+    # save it inside the writer's own transaction, whose statements commit no
+    # generation a reader can see. A registered reader then read-modify-writes
+    # the stale 4 KB page back, destroying the committed change for good.
     #
-    # An fd can be unregistered for two reasons, and neither is exotic: the
-    # registry is full, or HDR_DBID was still 0 when patra_open registered —
-    # which happens on a CONTENDED first open, because the id is assigned inside
-    # the LOCK_EX|LOCK_NB block that a contended open skips.
+    # An fd can be unregistered for three reasons, and none is exotic: the
+    # registry is full, the database is open here by another path (pc_register),
+    # or HDR_DBID was still 0 when patra_open registered — which happens on a
+    # CONTENDED first open, because the id is assigned inside the LOCK_EX|LOCK_NB
+    # block that a contended open skips.
     #
     # So: no identity means evict every slot holding this page number, whoever
     # owns it. Over-eviction only costs a re-read.
@@ -374,16 +426,32 @@ fn _pc_evict(fd, num): i64 {
     return 0;
 }
 
-# Generation gate: if the on-disk commit generation differs from the one the
-# cache is labeled with, another handle or process committed — flush the whole
-# cache and adopt the new generation. != (not >) so a WAL-recovery gen rewind
-# also forces a flush. Called once per read op after the header is re-read.
-fn _pc_check(disk_gen): i64 {
+# Generation gate: if the on-disk commit generation of the database behind `fd`
+# differs from the one its cached pages are labelled with, another handle or
+# process committed — drop that database's pages and adopt the new generation.
+# != (not >) so a WAL-recovery gen rewind also drops them. Called once per
+# statement, after the header is re-read. Other databases' pages stay (1.17.1;
+# the whole cache went, so two databases open in one process emptied it at
+# every statement).
+fn _pc_check(fd, disk_gen): i64 {
     if (_pc_on == 0) { return 0; }
+    if (_pc_reg_fd == 0) { return 0; }
     mutex_lock(_pc_mtx);
-    if (disk_gen != _pc_gen) {
-        memset(_pc_keys, 0, PC_CAP * 8);
-        _pc_gen = disk_gen;
+    var at = 0 - 1;
+    for (var i = 0; i < PCR_MAX; i = i + 1) {
+        if (at < 0) { if (load64(_pc_reg_fd + i * 8) == fd) { at = i; } }
+    }
+    if (at >= 0) {
+        if (load64(_pc_reg_gen + at * 8) != disk_gen) {
+            var dbid = load64(_pc_reg_id + at * 8);
+            for (var s = 0; s < PC_CAP; s = s + 1) {
+                if (load64(_pc_owns + s * 8) == dbid) {
+                    store64(_pc_keys + s * 8, 0);
+                    store64(_pc_owns + s * 8, 0);
+                }
+            }
+            _pc_label(dbid, disk_gen);
+        }
     }
     mutex_unlock(_pc_mtx);
     return 0;
@@ -393,26 +461,27 @@ fn _pc_check(disk_gen): i64 {
 fn _pc_flush(): i64 {
     if (_pc_on == 0) { return 0; }
     mutex_lock(_pc_mtx);
-    memset(_pc_keys, 0, PC_CAP * 8);
+    _pt_zero(_pc_keys, PC_CAP * 8);
     # 1.14.0: clear the owner table with the keys. A zeroed key already makes a
     # slot unmatchable, so leaving stale owners is not a correctness bug — but
     # a slot that says "empty" while still naming a database is exactly the
     # kind of half-cleared state that becomes one later.
-    memset(_pc_owns, 0, PC_CAP * 8);
+    _pt_zero(_pc_owns, PC_CAP * 8);
     mutex_unlock(_pc_mtx);
     return 0;
 }
 
-# Label the cache as coherent with generation `g`. A writer calls this after
-# bumping HDR_COMMITGEN (and evicting the pages it changed via page_write), so a
-# subsequent SAME-process reader's _pc_check finds gen == _pc_gen and does NOT
-# needlessly flush — the targeted evicts already made the cache coherent. A
-# cross-process writer can't reach our _pc_gen, so its commit still trips the
-# != flush in _pc_check. Called inside the writer's LOCK_EX.
-fn _pc_set_gen(g): i64 {
+# Label the pages of `fd`'s database coherent with generation `g`. A writer
+# calls this after bumping HDR_COMMITGEN (and evicting the pages it changed via
+# page_write), so a subsequent SAME-process reader's _pc_check finds the label
+# current and does NOT needlessly flush — the targeted evicts already made the
+# cache coherent. A cross-process writer can't reach our label, so its commit
+# still trips the != flush in _pc_check. Called inside the writer's LOCK_EX.
+fn _pc_set_gen(fd, g): i64 {
     if (_pc_on == 0) { return 0; }
     mutex_lock(_pc_mtx);
-    _pc_gen = g;
+    var dbid = _pc_dbid(fd);
+    if (dbid != 0) { _pc_label(dbid, g); }
     mutex_unlock(_pc_mtx);
     return 0;
 }

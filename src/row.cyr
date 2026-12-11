@@ -17,8 +17,7 @@ fn row_col_size(ctype): i64 {
     return COL_STR_SZ;
 }
 
-# Compute total row size from a schema page buffer
-# Total row size from schema page
+# Total row size from a schema page buffer
 fn row_compute_size(schema, ncols): i64 {
     var sz = 0;
     for (var i = 0; i < ncols; i = i + 1) {
@@ -28,8 +27,7 @@ fn row_compute_size(schema, ncols): i64 {
     return sz;
 }
 
-# Byte offset of column col_idx within a row
-# Byte offset of column within a row
+# Byte offset of column `col` within a row
 fn row_field_offset(schema, ncols, col): i64 {
     var off = 0;
     for (var i = 0; i < col; i = i + 1) {
@@ -49,10 +47,26 @@ fn row_write_int(row, off, val): i64 {
 # over COL_STR_SZ - 1 bytes first (INSERT, UPDATE SET, patra_insert_row — the
 # last before its OR IGNORE probe since 1.17.0).
 fn row_write_str(row, off, ptr, len): i64 {
-    memset(row + off, 0, COL_STR_SZ);
+    _pt_zero(row + off, COL_STR_SZ);
     var n = len;
     if (n > COL_STR_SZ - 1) { n = COL_STR_SZ - 1; }
-    memcpy(row + off, ptr, n);
+    _pt_copy(row + off, ptr, n);
+}
+
+# Does the `len` bytes at `ptr`, meant for a STR slot, hold a NUL (1.17.1)? Such
+# a value is refused, PATRA_ERR_PARAM, wherever one is stored or compared. The
+# slot keeps no length: a STR ends at its first NUL for every reader — WHERE,
+# ORDER BY, patra_result_get_str_len — so "n\0x" was stored whole, could not be
+# found by its own bytes, and was found by "n". Only a bound parameter or
+# patra_insert_row can carry one (SQL text ends at its NUL). TEXT and BYTES keep
+# their length and take any byte. (issue 2026-12-09, from bhava)
+fn _str_has_nul(ptr, len): i64 {
+    var i = 0;
+    while (i < len) {
+        if (load8(ptr + i) == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
 }
 
 # Read i64 value from row at offset
@@ -60,8 +74,7 @@ fn row_read_int(row, off): i64 {
     return load64(row + off);
 }
 
-# Returns pointer to the 256-byte string field (null-terminated)
-# Read string pointer from row at offset
+# Pointer to the 256-byte string field (null-terminated) at `off`
 fn row_read_str(row, off): i64 {
     return row + off;
 }

@@ -8,6 +8,7 @@
 - **Aggregates** — COUNT(*), and SUM, MIN, MAX over INT columns, with WHERE support
 - **B-tree storage** — pages in a single `.patra` file, crash-safe with WAL + flock on Linux; a process that dies mid-transaction is recovered before the next statement on any other handle (since 1.16.0; other targets: [SECURITY.md](SECURITY.md#supported-deployments))
 - **Indexes** — B-tree indexes on INT *and* STR columns (STR keys via djb2-64 hash + verify-on-hit): one primary index per table, plus up to seven named ones (`CREATE INDEX name ON t (col)`, since 1.17.0); `ORDER BY <indexed INT column> … LIMIT n` walks the index and stops at the limit
+- **Indexes are used for** `=`, ranges and `OR` lists of `=` in `SELECT`, and since 1.17.1 in `UPDATE`, `DELETE` and the aggregates too
 - **Transactions** — BEGIN/COMMIT/ROLLBACK with write-ahead logging
 - **Durability modes** — per-write fsync (default) or opt-in group-commit / batched fsync (`patra_set_sync_mode`)
 - **Prepared statements + bind params** — `?` placeholders with `patra_prepare` / `patra_bind_*`; parse-once, dispatch-many
@@ -95,9 +96,21 @@ on: handle calls return `PATRA_ERR_IO`, and `patra_result_*` accessors return 0,
 or -1 where -1 already meant "not that type", for a 0 result set or a row or
 column outside it. A statement whose memory is refused fails (`PATRA_ERR_IO`; a
 query returns `0`, never a partial answer) and leaves the file whole; outside a
-transaction a multi-row `UPDATE` / `DELETE` or an `ALTER` keeps the rows it
-reached, and inside one a statement that fails after writing makes `COMMIT` roll
-back.
+transaction a multi-row `UPDATE` / `DELETE` keeps the rows it reached, and inside
+one a statement that fails after writing makes `COMMIT` roll back. An `ALTER`
+happens whole or not at all, and a page that cannot be read fails its statement
+(1.17.1).
+
+**One statement per call (1.17.1).** A statement ends at its last clause or a `;`,
+and anything after it is `PATRA_ERR_SYNTAX`: `DELETE FROM t WEHRE id = 2` used to
+empty the table, and `VALUES (1), (2)` to store one row. A `STR` value holds at
+most 255 bytes (`PATRA_ERR_ROWSZ`) and no NUL (`PATRA_ERR_PARAM`); use `TEXT` or
+`BYTES` for anything else. A prepared statement takes at most 32 placeholders.
+
+**If a process dies** inside a transaction, the next statement on any handle undoes
+it. Outside one there is no undo: an autocommit statement killed part-way leaves
+the rows it had reached, findable by every index, and running it again completes
+it (1.17.1).
 
 ### Dependencies
 
@@ -111,7 +124,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.17.0"
+tag = "1.17.1"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",
@@ -246,7 +259,9 @@ SELECT col1, col2 FROM name
 SELECT * FROM name WHERE col = val
 SELECT * FROM name WHERE col > val AND col2 = val2
 SELECT COUNT(*) FROM name
-SELECT SUM(col), MIN(col), MAX(col) FROM name WHERE col > val
+SELECT SUM(col) FROM name WHERE col > val
+SELECT MIN(col) FROM name
+SELECT MAX(col) FROM name WHERE col = val OR col = val2
 SELECT * FROM name ORDER BY col1 DESC, col2 ASC
 SELECT * FROM name LIMIT n
 UPDATE name SET col = val WHERE col2 = val2
@@ -261,7 +276,7 @@ CREATE TABLE objects (hash STR, content BYTES)
 CREATE TABLE notes (id INT AUTOINCREMENT, body TEXT)
 ```
 
-Column types are `INT` (i64), `STR` (256-byte fixed), `TEXT` (variable-length text), and `BYTES` (variable-length binary; `BLOB` accepted as alias). No floating point. `TEXT` and `BYTES` share the same chain-page storage (the row holds a 16-byte ref; the payload spills across pages) and neither is comparable in `WHERE` or indexable. They differ at the SQL surface: `TEXT` is written from a string literal in `INSERT`/`UPDATE` and read via `patra_result_get_text_len` / `patra_result_read_text`; `BYTES` is binary and write/read only via the `patra_insert_row` / `patra_result_read_bytes` programmatic API. (Mirrors SQLite's TEXT vs BLOB.) `patra_insert_row` refuses a negative `BYTES` / `TEXT` length with `PATRA_ERR_PARAM`, writing nothing (1.16.6; it stored the length and answered `PATRA_OK`). For idempotent BYTES writes, `patra_insert_row_or_ignore` (same arguments as `patra_insert_row`) skips a row whose indexed key already exists — `patra_rows_affected(db)` then reads `0` (ignored) or `1` (inserted), the same split as SQL `INSERT OR IGNORE`. It probes the key *before* allocating the content chain, so a duplicate costs one index probe and no chain work; it needs an index on the conflict column (no index ⇒ always inserts).
+Column types are `INT` (i64), `STR` (256-byte fixed), `TEXT` (variable-length text), and `BYTES` (variable-length binary; `BLOB` accepted as alias). No floating point. `TEXT` and `BYTES` share the same chain-page storage (the row holds a 16-byte ref; the payload spills across pages) and neither is comparable in `WHERE` or indexable. They differ at the SQL surface: `TEXT` is written from a string literal in `INSERT`/`UPDATE` and read via `patra_result_get_text_len` / `patra_result_read_text`; `BYTES` is binary and write/read only via the `patra_insert_row` / `patra_result_read_bytes` programmatic API. (Mirrors SQLite's TEXT vs BLOB.) `patra_insert_row` refuses a negative length, a length with a `0` address, and a `STR` holding a NUL with `PATRA_ERR_PARAM`, writing nothing (1.16.6 for `BYTES` / `TEXT`, 1.17.1 for the rest). For idempotent BYTES writes, `patra_insert_row_or_ignore` (same arguments as `patra_insert_row`) skips a row whose indexed key already exists — `patra_rows_affected(db)` then reads `0` (ignored) or `1` (inserted), the same split as SQL `INSERT OR IGNORE`. It probes the key *before* allocating the content chain, so a duplicate costs one index probe and no chain work; it needs an index on the conflict column (no index ⇒ always inserts).
 
 **Errors, not quiet answers (1.16.0).** `LIMIT 0` returns no rows (it returned
 every row). `SUM` / `MIN` / `MAX` take an `INT` column; any other column fails
@@ -311,7 +326,7 @@ reads `PATRA_ERR_EXISTS` as "already there".
 
 An `INSERT` may name its columns — `INSERT INTO t (b, a) VALUES (...)` — to bind values by name in any order; columns left unnamed take their zero/empty default. Without a column list, values are positional in `CREATE TABLE` order.
 
-An INT column may be declared `AUTOINCREMENT` (one per table). When an `INSERT` omits that column or supplies `0`, patra assigns the next id (current `max + 1`, starting at `1`); an explicit non-zero value is honored. Deleting the highest row lets its id be reused.
+An INT column may be declared `AUTOINCREMENT` (one per table). When an `INSERT` omits that column or supplies `0`, patra assigns the next id (current `max + 1`, starting at `1`); an explicit non-zero value is honored. Deleting the highest row lets its id be reused. A column that holds the largest i64 has no next id: the `INSERT` is `PATRA_ERR_FULL` (1.17.1; the id wrapped negative). `SUM` past an i64 fails the query likewise.
 
 **Bind parameters** — to store values that may contain quotes (free text) or to avoid building SQL strings, use `?` placeholders with `patra_prepare` + `patra_bind_int` / `patra_bind_text`:
 

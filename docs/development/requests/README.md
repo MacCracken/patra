@@ -27,17 +27,17 @@ the `issues/` convention.
 
 ## Open requests
 
-- [`2026-10-30-sit-delete-update-by-index.md`](2026-10-30-sit-delete-update-by-index.md) — sit 1.13.0: `DELETE` / `UPDATE` with `WHERE <indexed column> = …` scan the table instead of using the B-tree.
-- [`2026-10-30-sit-transaction-syncs-per-page.md`](2026-10-30-sit-transaction-syncs-per-page.md) — sit 1.13.0: a transaction `fdatasync`s its WAL once per page it touches.
+None.
 
-Five requests have shipped and are indexed in [`archive/`](archive/): the
+Every shipped request is indexed in [`archive/`](archive/): sit's `DELETE` /
+`UPDATE` by index and its transaction that synced per page (both v1.17.1), the
 yeo-cy-test concurrent-readers P2 (v1.12.0) and insert-returning-id (v1.11.5),
 sit's BYTES `OR IGNORE` (v1.12.6), the argonaut audit-value escaping P1
 (v1.12.10), and sit's whole-table result-buffer report (v1.13.1).
 
-**Partially-shipped work does not stay here.** sit's v1.13.1 request had a second
-half — scan-path `LIMIT` sizing — that did not ship. The request is archived
-because the consumer's blocker is gone; the remaining half is carried on
-[`../roadmap.md`](../roadmap.md) under Deferred, where an item without a live
-consumer belongs. Leaving the request open would have mis-stated the consumer's
-position.
+**Partially-shipped work does not stay here.** When a request's blocker is gone and
+part of what it asked for is not done, the request is archived and the rest goes
+to [`../roadmap.md`](../roadmap.md) under Deferred, where an item without a live
+consumer belongs; leaving it open would mis-state the consumer's position. (The
+last such half, scan-path `LIMIT` sizing from sit's v1.13.1 request, shipped in
+v1.17.1.)

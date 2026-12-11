@@ -5,12 +5,11 @@
 
 # ── Open / Close ────────────────────
 
-# O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW = 2 + 64 + 1024 + 131072 = 132162
 # O_NOFOLLOW added in 1.5.2 (audit §2.8). file_open (io) bridges the agnos
-# ABI (namelen + AO_* flags); Linux passthrough keeps O_APPEND/O_NOFOLLOW.
+# ABI (namelen + AO_* flags); Linux passthrough keeps O_APPEND/O_NOFOLLOW. The
+# flags are spelled by name since 1.14.3: the literal carried x86_64's O_NOFOLLOW
+# bit, which is O_LARGEFILE on aarch64.
 fn jsonl_open(path): i64 {
-    # 1.14.3: O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW spelled by name — the literal 132162
-    # carried the x86_64 O_NOFOLLOW bit, which is O_LARGEFILE on aarch64 (cyrius 6.6.4).
     return file_open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | _pt_cloexec(), 420);
 }
 
@@ -22,18 +21,28 @@ fn jsonl_close(fd): i64 {
 
 # ── Append ────────────────────
 
-# Append raw data + newline with exclusive lock. PATRA_ERR_IO if any of the
-# three steps fails (1.16.2: a short write of the line, the newline's write and
-# the sync were unchecked, so a partial or unsynced record returned PATRA_OK).
-# An fd with nothing to sync — a pipe or terminal, where fdatasync is EINVAL —
-# is not a failure.
+# Append raw data + newline with exclusive lock. PATRA_ERR_IO if a write or the
+# sync fails (1.16.2: they were unchecked, so a partial or unsynced record
+# returned PATRA_OK). An fd with nothing to sync — a pipe or terminal, where
+# fdatasync is EINVAL — is not a failure.
+#
+# 1.17.1: the record and its newline go in one write, and a file that does not
+# end in a newline gets one first. An append that was cut short — a full disk, a
+# crash — left its partial line at the end of the file, and the next record was
+# written on to it: two records lost for one. The partial line now stays alone.
 fn jsonl_append(fd, data, len): i64 {
+    if (len < 0) { return PATRA_ERR_PARAM; }
+    var buf = _pt_alloc(len + 2);
+    if (buf == 0) { return PATRA_ERR_IO; }
     patra_lock_ex(fd);
+    var n = 0;
+    if (_jsonl_torn(fd) != 0) { store8(buf, 10); n = 1; }
+    _pt_copy(buf + n, data, len);
+    n = n + len;
+    store8(buf + n, 10);
+    n = n + 1;
     var r = PATRA_OK;
-    if (sys_write(fd, data, len) != len) { r = PATRA_ERR_IO; }
-    if (r == PATRA_OK) {
-        if (sys_write(fd, "\n", 1) != 1) { r = PATRA_ERR_IO; }
-    }
+    if (sys_write(fd, buf, n) != n) { r = PATRA_ERR_IO; }
     if (r == PATRA_OK) {
         var sr = _pt_fdatasync(fd);
         if (sr < 0) {
@@ -41,7 +50,19 @@ fn jsonl_append(fd, data, len): i64 {
         }
     }
     patra_unlock(fd);
+    _pt_free(buf);
     return r;
+}
+
+# Does the file behind `fd` end in the middle of a line? 0 when it is empty or
+# cannot say (a pipe, a write-only descriptor). Leaves the offset of a file that
+# has one at its end: reading the last byte does.
+fn _jsonl_torn(fd): i64 {
+    if (xlseek(fd, 0 - 1, 2) < 0) { return 0; }
+    var last = 0;
+    if (sys_read(fd, &last, 1) != 1) { xlseek(fd, 0, 2); return 0; }
+    if ((last & 0xff) == 10) { return 0; }
+    return 1;
 }
 
 # ── JSON string escaping ────────────────────
@@ -221,9 +242,11 @@ fn jsonl_append_obj(fd, keys, vals, types, n): i64 {
 # lines: array of (ptr, len) pairs — 16 bytes each
 enum JlrOff { JLR_COUNT = 0; JLR_DATA = 8; JLR_LINES = 16; JLR_SZ = 24; }
 
-# Read all lines from JSONL file into indexed result. 1.16.2: 0 when memory is
-# refused (every allocation here was unchecked, and a refusal was a store
-# through 0); jsonl_lines_free(0) is a no-op.
+# Read all lines from JSONL file into indexed result: every line that is not
+# empty, the last one whether or not a newline ends it. 0 when memory is refused
+# or the file cannot be read (1.17.1: a failed read was taken for the end of
+# the file, and the rest of the buffer — whatever the heap held — was split into
+# lines). jsonl_lines_count / _get / _len / _free take that 0.
 fn jsonl_read(fd): i64 {
     patra_lock_sh(fd);
     var size = xlseek(fd, 0, 2);
@@ -231,36 +254,37 @@ fn jsonl_read(fd): i64 {
 
     if (size <= 0) {
         patra_unlock(fd);
-        var lr = _pt_alloc(JLR_SZ);
-        if (lr == 0) { return 0; }
-        memset(lr, 0, JLR_SZ);
-        return lr;
+        var er = _pt_alloc(JLR_SZ);
+        if (er == 0) { return 0; }
+        _pt_zero(er, JLR_SZ);
+        return er;
     }
 
     var data = _pt_alloc(size + 1);
     if (data == 0) { patra_unlock(fd); return 0; }
     var rd = 0;
+    var bad = 0;
     var eof = 0;
     while (eof == 0) {
         if (rd >= size) { eof = 1; continue; }
         var n = sys_read(fd, data + rd, size - rd);
+        if (n < 0) { bad = 1; }
         if (n <= 0) { eof = 1; continue; }
         rd = rd + n;
     }
-    store8(data + size, 0);
     patra_unlock(fd);
+    if (bad != 0) { _pt_free(data); return 0; }
+    # What was read, should the file have shrunk since it was measured.
+    size = rd;
+    store8(data + size, 0);
 
-    # Count newlines
-    var nlc = 0;
+    # Count newlines, and a last line without one.
+    var nlc = 1;
     for (var i = 0; i < size; i = i + 1) {
         if (load8(data + i) == 10) { nlc = nlc + 1; }
     }
-    # Handle last line without trailing newline
-    if (size > 0) {
-        if (load8(data + size - 1) != 10) { nlc = nlc + 1; }
-    }
 
-    var lines = _pt_alloc(nlc * 16 + 16);
+    var lines = _pt_alloc(nlc * 16);
     if (lines == 0) { _pt_free(data); return 0; }
     var li = 0;
     var start = 0;
@@ -288,98 +312,109 @@ fn jsonl_read(fd): i64 {
     return lr;
 }
 
-# Get number of lines in read result
-fn jsonl_lines_count(lr): i64 { return load64(lr + JLR_COUNT); }
-
-# Get pointer to line data at index
-fn jsonl_lines_get(lr, idx): i64 {
-    var lines = load64(lr + JLR_LINES);
-    return load64(lines + idx * 16);
+# Number of lines in a read result (0 for the 0 of a failed read, 1.17.1)
+fn jsonl_lines_count(lr): i64 {
+    if (lr == 0) { return 0; }
+    return load64(lr + JLR_COUNT);
 }
 
-# Get length of line at index
+# Is `idx` a line of `lr`?
+fn _jl_line_ok(lr, idx): i64 {
+    if (idx < 0) { return 0; }
+    if (idx >= jsonl_lines_count(lr)) { return 0; }
+    return 1;
+}
+
+# Pointer to the line at `idx`; 0 outside the result (1.17.1)
+fn jsonl_lines_get(lr, idx): i64 {
+    if (_jl_line_ok(lr, idx) == 0) { return 0; }
+    return load64(load64(lr + JLR_LINES) + idx * 16);
+}
+
+# Length of the line at `idx`; 0 outside the result (1.17.1)
 fn jsonl_lines_len(lr, idx): i64 {
-    var lines = load64(lr + JLR_LINES);
-    return load64(lines + idx * 16 + 8);
+    if (_jl_line_ok(lr, idx) == 0) { return 0; }
+    return load64(load64(lr + JLR_LINES) + idx * 16 + 8);
 }
 
 # Free read result and all buffers
 fn jsonl_lines_free(lr): i64 {
     if (lr == 0) { return 0; }
-    var d = load64(lr + JLR_DATA);
-    var l = load64(lr + JLR_LINES);
-    if (d != 0) { _pt_free(d); }
-    if (l != 0) { _pt_free(l); }
+    _pt_free(load64(lr + JLR_DATA));
+    _pt_free(load64(lr + JLR_LINES));
     _pt_free(lr);
     return 0;
 }
 
 # ── Field extraction ────────────────────
 
-# Find "key": in a JSON line. Returns offset past the colon+space, or -1.
-fn _jl_find_key(line, llen, key, klen): i64 {
-    var i = 0;
-    var result = 0 - 1;
-    var done = 0;
-    while (done == 0) {
-        if (i >= llen) { done = 1; continue; }
-        if (load8(line + i) != 34) { i = i + 1; continue; }
-        # Found opening quote — check if key matches
+# The closing quote of the JSON string whose content starts at `i`, or `llen`
+# when the line ends first. A backslash takes the next byte with it.
+fn _jl_str_end(line, llen, i): i64 {
+    while (i < llen) {
+        var c = load8(line + i);
+        if (c == 34) { return i; }
+        if (c == 92) { i = i + 1; }
         i = i + 1;
-        if (i + klen >= llen) { done = 1; continue; }
-        var eq = memeq(line + i, key, klen);
-        if (eq != 0) {
-            if (load8(line + i + klen) == 34) {
-                # Matched "key" — skip to colon
-                i = i + klen + 1;
-                var fdone = 0;
-                while (fdone == 0) {
-                    if (i >= llen) { fdone = 1; continue; }
-                    if (load8(line + i) == 58) { fdone = 1; continue; }
-                    i = i + 1;
-                }
-                i = i + 1;
-                # Skip whitespace
-                var sdone = 0;
-                while (sdone == 0) {
-                    if (i >= llen) { sdone = 1; continue; }
-                    if (load8(line + i) != 32) { sdone = 1; continue; }
-                    i = i + 1;
-                }
-                result = i;
-                done = 1;
-                continue;
-            }
-        }
-        # Skip past this string value
-        var qdone = 0;
-        while (qdone == 0) {
-            if (i >= llen) { qdone = 1; continue; }
-            if (load8(line + i) == 34) { qdone = 1; continue; }
-            i = i + 1;
-        }
-        if (i < llen) { i = i + 1; }
     }
-    return result;
+    return llen;
 }
 
-# Get string value for key from JSON line. Returns ptr to content (inside quotes), sets len.
-# out_len: pointer to store length. Returns pointer or 0.
-# Extract string field from JSON line by key
+fn _jl_skip_ws(line, llen, i): i64 {
+    while (i < llen) {
+        if (_is_ws(load8(line + i)) == 0) { return i; }
+        i = i + 1;
+    }
+    return i;
+}
+
+# Find `key` among the keys of a line's object. Returns the offset of its value,
+# or -1. A key is a string with a colon after it, in the line's own object — not
+# one inside a value.
+#
+# ⚠ 1.17.1: any string equal to `key` matched, and the value was whatever came
+# after the next colon. `{"who": "role", "next": 7, "role": 5}` answered 7 for
+# "role": text a user supplied as a VALUE chose which field was read. A string
+# ended at its first quote, too, an escaped one included.
+fn _jl_find_key(line, llen, key, klen): i64 {
+    var i = 0;
+    var depth = 0;
+    while (i < llen) {
+        var c = load8(line + i);
+        if (c == 34) {
+            var start = i + 1;
+            var end = _jl_str_end(line, llen, start);
+            i = _jl_skip_ws(line, llen, end + 1);
+            if (i < llen) {
+                if (load8(line + i) == 58) {
+                    i = _jl_skip_ws(line, llen, i + 1);
+                    if (depth < 2 && end - start == klen) {
+                        if (memeq(line + start, key, klen) != 0) { return i; }
+                    }
+                }
+            }
+            continue;
+        }
+        if (c == 123 || c == 91) { depth = depth + 1; }
+        if (c == 125 || c == 93) { depth = depth - 1; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# Extract the string value of `key` from a JSON line: a pointer to its content
+# inside the quotes, escapes as written, with its length at `out_len`. 0 when the
+# key is absent, its value is not a string, or the string does not end.
+# 1.17.1: it ended at the first quote, an escaped one included.
 fn jsonl_get_str(line, llen, key, klen, out_len): i64 {
     var off = _jl_find_key(line, llen, key, klen);
     if (off < 0) { return 0; }
     if (off >= llen) { return 0; }
     if (load8(line + off) != 34) { return 0; }
-    off = off + 1;
-    var start = off;
-    var edone = 0;
-    while (edone == 0) {
-        if (off >= llen) { edone = 1; continue; }
-        if (load8(line + off) == 34) { edone = 1; continue; }
-        off = off + 1;
-    }
-    store64(out_len, off - start);
+    var start = off + 1;
+    var end = _jl_str_end(line, llen, start);
+    if (end >= llen) { return 0; }
+    store64(out_len, end - start);
     return line + start;
 }
 
@@ -392,46 +427,50 @@ fn jsonl_get_int(line, llen, key, klen): i64 {
     if (off >= llen) { return 0; }
     var neg = 0;
     if (load8(line + off) == 45) { neg = 1; off = off + 1; }
+    # Accumulated as a negative number, whose range is one wider: the most
+    # negative i64 reads back, and nothing else past the ends does. 1.17.1 — the
+    # check let a last digit of 8 or 9 through, so 9223372036854775808 came back
+    # as the most negative i64.
+    var lo = 0 - 0x7FFFFFFFFFFFFFFF;
+    if (neg != 0) { lo = lo - 1; }
     var val = 0;
-    var ovf = 0;
-    var pdone = 0;
-    # 9223372036854775807 / 10 = 922337203685477580 — any val above this
-    # overflows on the next `*10`. Strictly-greater is correct: val=cutoff
-    # leaves room for up to +7, which a single digit can't exceed.
-    var limit = 922337203685477580;
-    while (pdone == 0) {
-        if (off >= llen) { pdone = 1; continue; }
-        var c = load8(line + off);
-        if (c < 48) { pdone = 1; continue; }
-        if (c > 57) { pdone = 1; continue; }
-        if (val > limit) { ovf = 1; pdone = 1; continue; }
-        val = val * 10 + (c - 48);
+    while (off < llen) {
+        var d = load8(line + off) - 48;
+        if (d < 0 || d > 9) { off = llen; continue; }
+        if (val < (0 - 922337203685477580)) { return 0; }
+        if (val * 10 < lo + d) { return 0; }
+        val = val * 10 - d;
         off = off + 1;
     }
-    if (ovf != 0) { return 0; }
-    if (neg != 0) { val = 0 - val; }
+    if (neg == 0) { return 0 - val; }
     return val;
 }
 
 # ── Count lines ────────────────────
 
-# Count lines in JSONL file. 1.16.2: -1 when its buffer is refused (it was a
-# read into address 0).
+# Number of lines jsonl_read would return (1.17.1: it counted newlines, so an
+# empty line was one and a last line without a newline was none). -1 when its
+# buffer is refused or the file cannot be read.
 fn jsonl_count(fd): i64 {
     var buf = _pt_alloc(4096);
     if (buf == 0) { return 0 - 1; }
     patra_lock_sh(fd);
     xlseek(fd, 0, 0);
     var count = 0;
-    var eof = 0;
-    while (eof == 0) {
-        var n = sys_read(fd, buf, 4096);
-        if (n <= 0) { eof = 1; continue; }
+    var open = 0;            # 1 = bytes seen since the last newline
+    var n = sys_read(fd, buf, 4096);
+    while (n > 0) {
         for (var i = 0; i < n; i = i + 1) {
-            if (load8(buf + i) == 10) { count = count + 1; }
+            if (load8(buf + i) != 10) { open = 1; }
+            else {
+                count = count + open;
+                open = 0;
+            }
         }
+        n = sys_read(fd, buf, 4096);
     }
-    _pt_free(buf);
     patra_unlock(fd);
-    return count;
+    _pt_free(buf);
+    if (n < 0) { return 0 - 1; }
+    return count + open;
 }

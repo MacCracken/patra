@@ -109,7 +109,16 @@ enum PROff {
     # 1.16.0: 1 when the SELECT has a LIMIT clause. PR_LIMIT alone could not
     # tell "no LIMIT" from "LIMIT 0" (both 0), so LIMIT 0 returned every row.
     PR_HAS_LIMIT = 3352;
+    # 1.17.1: each WHERE condition resolved to its column (where.cyr
+    # _where_bind): WH_MAX entries of WHR_SZ, then the flag that says they are
+    # filled. The parser leaves the flag 0.
+    PR_WH_RES = 3360;
+    PR_WH_BOUND = 3872;
+    PR_SZ = 4096;
 }
+
+# A resolved WHERE condition: 16 bytes
+enum WhrOff { WHR_KIND = 0; WHR_OFF = 8; WHR_SZ = 16; }
 
 # CREATE column item: 24 bytes
 enum CROff { CR_NPTR = 0; CR_NLEN = 8; CR_TYPE = 16; CR_SZ = 24; }
@@ -168,7 +177,7 @@ enum CmpOp {
 # WHERE join type
 enum WhJoin { WH_AND = 0; WH_OR = 1; }
 
-# Hard cap on WHERE conditions per statement. `_spr()` is 4096 bytes;
+# Hard cap on WHERE conditions per statement. `_spr()` is PR_SZ (4096) bytes;
 # PR_WHERE starts at 1024 and entries are 56 bytes, so 32 conditions fit
 # with headroom (ending at 2816). Audit 2026-04-21 §2.10 — prevents heap
 # corruption from attacker-supplied `WHERE a=1 AND a=1 AND ...` storms.
@@ -227,7 +236,7 @@ fn _sql_ensure(): i64 {
         thread_local_set(TLS_TOKS, _pt_alloc(MAX_TOKENS * TOK_SZ));
         if (thread_local_get(TLS_TOKS) == 0) { return PATRA_ERR_IO; }
     }
-    thread_local_set(TLS_PR, _pt_alloc(4096));
+    thread_local_set(TLS_PR, _pt_alloc(PR_SZ));
     if (thread_local_get(TLS_PR) == 0) { return PATRA_ERR_IO; }
     return 0;
 }
@@ -284,57 +293,66 @@ fn _is_ws(c): i64 {
 
 # ── Keyword matching ───────────────────────
 
+# Is the `len`-byte word at `ptr` the keyword `kw`, which has that length?
 fn _kw_eq(ptr, len, kw): i64 {
-    var kl = strlen(kw);
-    if (len != kl) { return 0; }
     for (var i = 0; i < len; i = i + 1) {
         if (_to_upper(load8(ptr + i)) != load8(kw + i)) { return 0; }
     }
     return 1;
 }
 
+# The token type of the word at `ptr`. Keywords are grouped by length (1.17.1),
+# so a word is compared with the few it could be; it was measured against all
+# 39, and a table or column name — the usual word — against every one.
 fn _classify_ident(ptr, len): i64 {
-    if (_kw_eq(ptr, len, "CREATE")) { return SQLT_CREATE; }
-    if (_kw_eq(ptr, len, "TABLE"))  { return SQLT_TABLE; }
-    if (_kw_eq(ptr, len, "INSERT")) { return SQLT_INSERT; }
-    if (_kw_eq(ptr, len, "INTO"))   { return SQLT_INTO; }
-    if (_kw_eq(ptr, len, "VALUES")) { return SQLT_VALUES; }
-    if (_kw_eq(ptr, len, "SELECT")) { return SQLT_SELECT; }
-    if (_kw_eq(ptr, len, "FROM"))   { return SQLT_FROM; }
-    if (_kw_eq(ptr, len, "INT"))    { return SQLT_KW_INT; }
-    if (_kw_eq(ptr, len, "STR"))    { return SQLT_KW_STR; }
-    # BYTES is the canonical column-type keyword. BLOB is accepted as a
-    # case-insensitive alias so habitual "BLOB" spellings still parse.
-    if (_kw_eq(ptr, len, "BYTES"))  { return SQLT_KW_BYTES; }
-    if (_kw_eq(ptr, len, "BLOB"))   { return SQLT_KW_BYTES; }
-    if (_kw_eq(ptr, len, "AUTOINCREMENT")) { return SQLT_KW_AUTOINC; }
-    if (_kw_eq(ptr, len, "TEXT"))   { return SQLT_KW_TEXT; }
-    if (_kw_eq(ptr, len, "WHERE"))  { return SQLT_WHERE; }
-    if (_kw_eq(ptr, len, "AND"))    { return SQLT_AND; }
-    if (_kw_eq(ptr, len, "OR"))     { return SQLT_OR; }
-    if (_kw_eq(ptr, len, "UPDATE")) { return SQLT_UPDATE; }
-    if (_kw_eq(ptr, len, "SET"))    { return SQLT_SET; }
-    if (_kw_eq(ptr, len, "DELETE")) { return SQLT_DELETE; }
-    if (_kw_eq(ptr, len, "ORDER"))  { return SQLT_ORDER; }
-    if (_kw_eq(ptr, len, "BY"))     { return SQLT_BY; }
-    if (_kw_eq(ptr, len, "LIMIT"))  { return SQLT_LIMIT; }
-    if (_kw_eq(ptr, len, "ASC"))    { return SQLT_ASC; }
-    if (_kw_eq(ptr, len, "DESC"))   { return SQLT_DESC; }
-    if (_kw_eq(ptr, len, "COUNT")) { return SQLT_COUNT; }
-    if (_kw_eq(ptr, len, "SUM"))   { return SQLT_SUM; }
-    if (_kw_eq(ptr, len, "MIN"))   { return SQLT_MINF; }
-    if (_kw_eq(ptr, len, "MAX"))   { return SQLT_MAXF; }
-    if (_kw_eq(ptr, len, "INDEX")) { return SQLT_INDEX; }
-    if (_kw_eq(ptr, len, "ON"))    { return SQLT_ON; }
-    if (_kw_eq(ptr, len, "DROP"))  { return SQLT_DROP; }
-    if (_kw_eq(ptr, len, "LIKE"))  { return SQLT_LIKE; }
-    if (_kw_eq(ptr, len, "VACUUM")) { return SQLT_VACUUM; }
-    if (_kw_eq(ptr, len, "ALTER"))  { return SQLT_ALTER; }
-    if (_kw_eq(ptr, len, "ADD"))    { return SQLT_ADD; }
-    if (_kw_eq(ptr, len, "COLUMN")) { return SQLT_COLUMN; }
-    if (_kw_eq(ptr, len, "RENAME")) { return SQLT_RENAME; }
-    if (_kw_eq(ptr, len, "TO"))     { return SQLT_TO; }
-    if (_kw_eq(ptr, len, "IGNORE")) { return SQLT_IGNORE; }
+    if (len == 2) {
+        if (_kw_eq(ptr, len, "OR")) { return SQLT_OR; }
+        if (_kw_eq(ptr, len, "BY")) { return SQLT_BY; }
+        if (_kw_eq(ptr, len, "ON")) { return SQLT_ON; }
+        if (_kw_eq(ptr, len, "TO")) { return SQLT_TO; }
+    } elif (len == 3) {
+        if (_kw_eq(ptr, len, "AND")) { return SQLT_AND; }
+        if (_kw_eq(ptr, len, "INT")) { return SQLT_KW_INT; }
+        if (_kw_eq(ptr, len, "STR")) { return SQLT_KW_STR; }
+        if (_kw_eq(ptr, len, "SET")) { return SQLT_SET; }
+        if (_kw_eq(ptr, len, "ASC")) { return SQLT_ASC; }
+        if (_kw_eq(ptr, len, "SUM")) { return SQLT_SUM; }
+        if (_kw_eq(ptr, len, "MIN")) { return SQLT_MINF; }
+        if (_kw_eq(ptr, len, "MAX")) { return SQLT_MAXF; }
+        if (_kw_eq(ptr, len, "ADD")) { return SQLT_ADD; }
+    } elif (len == 4) {
+        if (_kw_eq(ptr, len, "FROM")) { return SQLT_FROM; }
+        if (_kw_eq(ptr, len, "INTO")) { return SQLT_INTO; }
+        if (_kw_eq(ptr, len, "LIKE")) { return SQLT_LIKE; }
+        if (_kw_eq(ptr, len, "DESC")) { return SQLT_DESC; }
+        if (_kw_eq(ptr, len, "TEXT")) { return SQLT_KW_TEXT; }
+        if (_kw_eq(ptr, len, "DROP")) { return SQLT_DROP; }
+        # BYTES is the canonical column-type keyword. BLOB is accepted as a
+        # case-insensitive alias so habitual "BLOB" spellings still parse.
+        if (_kw_eq(ptr, len, "BLOB")) { return SQLT_KW_BYTES; }
+    } elif (len == 5) {
+        if (_kw_eq(ptr, len, "WHERE")) { return SQLT_WHERE; }
+        if (_kw_eq(ptr, len, "ORDER")) { return SQLT_ORDER; }
+        if (_kw_eq(ptr, len, "LIMIT")) { return SQLT_LIMIT; }
+        if (_kw_eq(ptr, len, "COUNT")) { return SQLT_COUNT; }
+        if (_kw_eq(ptr, len, "TABLE")) { return SQLT_TABLE; }
+        if (_kw_eq(ptr, len, "INDEX")) { return SQLT_INDEX; }
+        if (_kw_eq(ptr, len, "BYTES")) { return SQLT_KW_BYTES; }
+        if (_kw_eq(ptr, len, "ALTER")) { return SQLT_ALTER; }
+    } elif (len == 6) {
+        if (_kw_eq(ptr, len, "SELECT")) { return SQLT_SELECT; }
+        if (_kw_eq(ptr, len, "INSERT")) { return SQLT_INSERT; }
+        if (_kw_eq(ptr, len, "VALUES")) { return SQLT_VALUES; }
+        if (_kw_eq(ptr, len, "UPDATE")) { return SQLT_UPDATE; }
+        if (_kw_eq(ptr, len, "DELETE")) { return SQLT_DELETE; }
+        if (_kw_eq(ptr, len, "IGNORE")) { return SQLT_IGNORE; }
+        if (_kw_eq(ptr, len, "CREATE")) { return SQLT_CREATE; }
+        if (_kw_eq(ptr, len, "COLUMN")) { return SQLT_COLUMN; }
+        if (_kw_eq(ptr, len, "RENAME")) { return SQLT_RENAME; }
+        if (_kw_eq(ptr, len, "VACUUM")) { return SQLT_VACUUM; }
+    } elif (len == 13) {
+        if (_kw_eq(ptr, len, "AUTOINCREMENT")) { return SQLT_KW_AUTOINC; }
+    }
     return SQLT_IDENT;
 }
 
@@ -630,6 +648,22 @@ fn _ident_fits(pos, cap): i64 {
     return 1;
 }
 
+# The statement must end at token `pos` — any number of `;`, then nothing:
+# PATRA_OK, else PATRA_ERR_SYNTAX (1.17.1). Every parser below returns through
+# this.
+#
+# ⚠ Nothing looked past the last clause a parser knew, so whatever followed was
+# dropped and the rest was run. `DELETE FROM t WEHRE id = 2` was DELETE FROM t:
+# it emptied the table and answered PATRA_OK. `INSERT ... VALUES (1), (2)`
+# stored one row of the two, `DELETE ... WHERE a = 1 LIMIT 1` deleted every
+# match, `SELECT * FROM a, b` read a, and of two statements in one string only
+# the first ran.
+fn _stmt_end(pos): i64 {
+    while (_tok_type(pos) == SQLT_SEMI) { pos = pos + 1; }
+    if (_tok_type(pos) != SQLT_EOF) { return PATRA_ERR_SYNTAX; }
+    return PATRA_OK;
+}
+
 fn _parse_create(): i64 {
     var pos = 0;
     if (_tok_type(pos) != SQLT_CREATE) { return PATRA_ERR_SYNTAX; }
@@ -688,7 +722,7 @@ fn _parse_create(): i64 {
     if (ncols == 0) { return PATRA_ERR_SYNTAX; }
 
     store64(_spr() + PR_COUNT, ncols);
-    return PATRA_OK;
+    return _stmt_end(pos);
 }
 
 fn _parse_insert(): i64 {
@@ -784,7 +818,7 @@ fn _parse_insert(): i64 {
     }
 
     store64(_spr() + PR_COUNT, nvals);
-    return PATRA_OK;
+    return _stmt_end(pos);
 }
 
 fn _parse_select(): i64 {
@@ -908,7 +942,7 @@ fn _parse_select(): i64 {
         pos = pos + 1;
     }
 
-    return PATRA_OK;
+    return _stmt_end(pos);
 }
 
 fn _parse_update(): i64 {
@@ -972,7 +1006,7 @@ fn _parse_update(): i64 {
 
     pos = _parse_where(pos);
     if (pos < 0) { return PATRA_ERR_SYNTAX; }
-    return PATRA_OK;
+    return _stmt_end(pos);
 }
 
 fn _parse_delete(): i64 {
@@ -991,7 +1025,7 @@ fn _parse_delete(): i64 {
 
     pos = _parse_where(pos);
     if (pos < 0) { return PATRA_ERR_SYNTAX; }
-    return PATRA_OK;
+    return _stmt_end(pos);
 }
 
 fn _parse_create_index(): i64 {
@@ -1026,7 +1060,7 @@ fn _parse_create_index(): i64 {
     store64(_spr() + PR_ITEMS + 8, _tok_len(pos));
     pos = pos + 1;
     if (_tok_type(pos) != SQLT_RPAREN) { return PATRA_ERR_SYNTAX; }
-    return PATRA_OK;
+    return _stmt_end(pos + 1);
 }
 
 fn _parse_drop(): i64 {
@@ -1040,7 +1074,7 @@ fn _parse_drop(): i64 {
     store64(_spr() + PR_STMT, STMT_DROP);
     store64(_spr() + PR_TNAME, _tok_ptr(pos));
     store64(_spr() + PR_TNLEN, _tok_len(pos));
-    return PATRA_OK;
+    return _stmt_end(pos + 1);
 }
 
 fn _parse_alter(): i64 {
@@ -1075,7 +1109,7 @@ fn _parse_alter(): i64 {
         elif (tt == SQLT_KW_TEXT)  { store64(item + CR_TYPE, COL_TEXT); }
         else { return PATRA_ERR_SYNTAX; }
         store64(_spr() + PR_STMT, STMT_ALTER_ADD);
-        return PATRA_OK;
+        return _stmt_end(pos + 1);
     }
     if (nxt == SQLT_DROP) {
         pos = pos + 1;
@@ -1086,7 +1120,7 @@ fn _parse_alter(): i64 {
         store64(itemd + CR_NPTR, _tok_ptr(pos));
         store64(itemd + CR_NLEN, _tok_len(pos));
         store64(_spr() + PR_STMT, STMT_ALTER_DROP_COL);
-        return PATRA_OK;
+        return _stmt_end(pos + 1);
     }
     if (nxt == SQLT_RENAME) {
         pos = pos + 1;
@@ -1099,7 +1133,7 @@ fn _parse_alter(): i64 {
             store64(item2 + CR_NPTR, _tok_ptr(pos));
             store64(item2 + CR_NLEN, _tok_len(pos));
             store64(_spr() + PR_STMT, STMT_ALTER_RENAME_TBL);
-            return PATRA_OK;
+            return _stmt_end(pos + 1);
         }
         if (rt == SQLT_COLUMN) {
             pos = pos + 1;
@@ -1116,7 +1150,7 @@ fn _parse_alter(): i64 {
             store64(item4 + CR_NPTR, _tok_ptr(pos));
             store64(item4 + CR_NLEN, _tok_len(pos));
             store64(_spr() + PR_STMT, STMT_ALTER_RENAME_COL);
-            return PATRA_OK;
+            return _stmt_end(pos + 1);
         }
         return PATRA_ERR_SYNTAX;
     }
@@ -1132,7 +1166,7 @@ fn _parse_vacuum(): i64 {
     store64(_spr() + PR_STMT, STMT_VACUUM);
     store64(_spr() + PR_TNAME, _tok_ptr(pos));
     store64(_spr() + PR_TNLEN, _tok_len(pos));
-    return PATRA_OK;
+    return _stmt_end(pos + 1);
 }
 
 # Parse tokenized SQL into parse result
@@ -1140,7 +1174,7 @@ fn sql_parse(): i64 {
     # Refuse anything the TOKENIZER could not represent faithfully (token limit
     # reached, unterminated string literal).
     if (_lexerr() != 0) { return PATRA_ERR_SYNTAX; }
-    memset(_spr(), 0, 4096);
+    _pt_zero(_spr(), PR_SZ);
     var r = PATRA_ERR_SYNTAX;
     var tt = _tok_type(0);
     if (tt == SQLT_CREATE) {

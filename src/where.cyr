@@ -22,10 +22,18 @@ fn _cmp_int(a, b, op): i64 {
     return 0;
 }
 
-# Compare null-terminated string against ptr+len for equality
+# Compare a STR slot (null-terminated) against ptr+len for equality: the same
+# bytes, then the slot's NUL. `len` is at most COL_STR_SZ - 1
+# (where_validate_types).
 fn _streq_pl(ns, ptr, len): i64 {
-    if (strlen(ns) != len) { return 0; }
-    return memeq(ns, ptr, len);
+    if (len >= COL_STR_SZ) { return 0; }
+    var i = 0;
+    while (i < len) {
+        if (load8(ns + i) != load8(ptr + i)) { return 0; }
+        i = i + 1;
+    }
+    if (load8(ns + len) != 0) { return 0; }
+    return 1;
 }
 
 # Lexicographic compare: null-terminated vs ptr+len. Returns <0, 0, >0.
@@ -113,12 +121,39 @@ fn _cmp_str(row_str, cmp_ptr, cmp_len, op): i64 {
     return 0;
 }
 
-# Evaluate WHERE conditions against a single row.
-# Returns 1 if row matches, 0 if not.
-# pr = parse result buffer (_sql_pr).
-# Evaluate WHERE conditions against a row (1=match, 0=no)
+# Resolve every WHERE condition to its column ONCE per statement (1.17.1): its
+# place in PR_WH_RES takes how to compare it — COL_INT, COL_STR, or -1 for a
+# condition no row meets — and the column's offset in a row. where_eval did this
+# for every condition of every row: a name comparison against each column of the
+# table and a walk over the column types to add up the offset, more than half of
+# what a filtered scan cost.
+#
+# -1 is a name the table does not have, which matches nothing, and a TEXT or
+# BYTES column: a row holds a reference to the value, not the value, so no
+# operator is defined over them (filter those in application code).
+fn _where_bind(schema, ncols, pr): i64 {
+    var wcount = load64(pr + PR_WHERE_N);
+    for (var i = 0; i < wcount; i = i + 1) {
+        var cond = pr + PR_WHERE + i * WH_ENTRY_SZ;
+        var res = pr + PR_WH_RES + i * WHR_SZ;
+        store64(res + WHR_KIND, 0 - 1);
+        store64(res + WHR_OFF, 0);
+        var ci = _wh_resolve_col(schema, ncols, load64(cond + WH_COL_PTR), load64(cond + WH_COL_LEN));
+        if (ci >= 0) {
+            var ct = load64(schema + SCH_START + ci * SCH_ENTRY_SZ + SCH_CTYPE);
+            store64(res + WHR_OFF, row_field_offset(schema, ncols, ci));
+            if (ct == load64(cond + WH_VAL_TYPE)) {
+                if (ct == COL_INT || ct == COL_STR) { store64(res + WHR_KIND, ct); }
+            }
+        }
+    }
+    store64(pr + PR_WH_BOUND, 1);
+    return 0;
+}
+
 # Validate every WHERE condition's value type against its column, ONCE per
-# statement, before any row is touched.
+# statement, before any row is touched, and resolve the conditions for
+# where_eval (_where_bind).
 #
 # where_eval compares per row and has no error channel, so a type mismatch just
 # failed to match — `intcol != 'str'` excluded every row where it should have
@@ -134,7 +169,7 @@ fn _cmp_str(row_str, cmp_ptr, cmp_len, op): i64 {
 #
 # A column that does not resolve is deliberately NOT an error here — that stays
 # where_eval's existing no-match behaviour. Returns PATRA_OK, PATRA_ERR_TYPE,
-# or PATRA_ERR_ROWSZ. (audit 2026-08-18 S2-7)
+# PATRA_ERR_ROWSZ or PATRA_ERR_PARAM. (audit 2026-08-18 S2-7)
 #
 # 1.17.0: a STR literal longer than a STR slot holds (COL_STR_SZ - 1 = 255
 # bytes) is PATRA_ERR_ROWSZ, as the same value is refused by INSERT and
@@ -143,6 +178,8 @@ fn _cmp_str(row_str, cmp_ptr, cmp_len, op): i64 {
 # (row_write_str), so a query and a write disagreed about the same value.
 # LIKE is exempt: its operand is a pattern, not a value, and a pattern longer
 # than any value it matches is well-formed. (issue 2026-11-05, from agnostic)
+# 1.17.1: and one holding a NUL is PATRA_ERR_PARAM, for the same reason and with
+# the same exemption (row.cyr _str_has_nul).
 fn where_validate_types(schema, ncols, pr): i64 {
     var wcount = load64(pr + PR_WHERE_N);
     for (var i = 0; i < wcount; i = i + 1) {
@@ -159,58 +196,42 @@ fn where_validate_types(schema, ncols, pr): i64 {
                 if (vt != COL_STR) { return PATRA_ERR_TYPE; }
                 if (load64(cond + WH_CMP_OP) != CMP_LIKE) {
                     if (load64(cond + WH_STR_LEN) > COL_STR_SZ - 1) { return PATRA_ERR_ROWSZ; }
+                    if (_str_has_nul(load64(cond + WH_STR_PTR), load64(cond + WH_STR_LEN)) != 0) {
+                        return PATRA_ERR_PARAM;
+                    }
                 }
             }
         }
     }
+    _where_bind(schema, ncols, pr);
     return PATRA_OK;
 }
 
+# Evaluate the WHERE conditions in `pr` (a parse result) against one row:
+# 1 = it matches, 0 = it does not. Every statement has run where_validate_types
+# first, which resolves them; a caller that has not gets them resolved here.
 fn where_eval(row, schema, ncols, pr): i64 {
     var wcount = load64(pr + PR_WHERE_N);
     if (wcount == 0) { return 1; }
+    if (load64(pr + PR_WH_BOUND) == 0) { _where_bind(schema, ncols, pr); }
 
-    var join = load64(pr + PR_WHERE_JOIN);
-    # AND: start true, any false → false
-    # OR:  start false, any true → true
-    var result = 0;
-    if (join == WH_AND) { result = 1; }
-
+    # AND fails at the first condition that does, OR holds at the first that does.
+    var stop = 0;
+    if (load64(pr + PR_WHERE_JOIN) != WH_AND) { stop = 1; }
+    var cond = pr + PR_WHERE;
+    var res = pr + PR_WH_RES;
     for (var i = 0; i < wcount; i = i + 1) {
-        var cond = pr + PR_WHERE + i * WH_ENTRY_SZ;
-        var col_idx = _wh_resolve_col(schema, ncols,
-          load64(cond + WH_COL_PTR), load64(cond + WH_COL_LEN));
-        if (col_idx < 0) {
-            if (join == WH_AND) { result = 0; }
-            continue;
-        }
-
-        var col_type = load64(schema + SCH_START + col_idx * SCH_ENTRY_SZ + SCH_CTYPE);
-        var val_type = load64(cond + WH_VAL_TYPE);
-        var off = row_field_offset(schema, ncols, col_idx);
-        var cmp = load64(cond + WH_CMP_OP);
         var hit = 0;
-
-        if (col_type == COL_INT) {
-            if (val_type == COL_INT) {
-                hit = _cmp_int(row_read_int(row, off), load64(cond + WH_INT_VAL), cmp);
-            }
-        } elif (col_type == COL_STR) {
-            if (val_type == COL_STR) {
-                hit = _cmp_str(row_read_str(row, off),
-                  load64(cond + WH_STR_PTR), load64(cond + WH_STR_LEN), cmp);
-            }
+        var kind = load64(res + WHR_KIND);
+        if (kind == COL_INT) {
+            hit = _cmp_int(load64(row + load64(res + WHR_OFF)), load64(cond + WH_INT_VAL), load64(cond + WH_CMP_OP));
+        } elif (kind == COL_STR) {
+            hit = _cmp_str(row + load64(res + WHR_OFF),
+              load64(cond + WH_STR_PTR), load64(cond + WH_STR_LEN), load64(cond + WH_CMP_OP));
         }
-        # COL_BYTES / COL_TEXT: WHERE never matches — variable-length values
-        # aren't comparable via = / LIKE / ordered ops (the row holds only a
-        # chain ref, not the payload). Filter in application code.
-
-        if (join == WH_AND) {
-            if (hit == 0) { result = 0; }
-        } else {
-            if (hit != 0) { result = 1; }
-        }
+        if (hit == stop) { return stop; }
+        cond = cond + WH_ENTRY_SZ;
+        res = res + WHR_SZ;
     }
-
-    return result;
+    return 1 - stop;
 }

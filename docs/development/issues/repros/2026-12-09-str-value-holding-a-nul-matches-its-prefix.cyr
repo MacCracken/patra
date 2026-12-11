@@ -1,0 +1,45 @@
+# patra 1.17.0 (dist/patra.cyr at its tag) on cyrius 6.7.18: a STR value holding a NUL, bound with its length.
+include "dist/patra.cyr"
+
+fn pr(label, v) {
+    print(label, strlen(label));
+    print(" = ", 3);
+    fmt_int(v);
+    print("\n", 1);
+    return 0;
+}
+
+fn count_where(db, p, n): i64 {
+    var st = patra_prepare(db, "SELECT n FROM t WHERE id = ?");
+    patra_bind_text(st, 0, p, n);
+    var rs = patra_query_prepared(db, st);
+    var c = 0 - 9;
+    if (rs != 0) { c = patra_result_count(rs); patra_result_free(rs); }
+    patra_finalize(st);
+    return c;
+}
+
+fn main(): i64 {
+    alloc_init();
+    patra_init();
+    var path = "build/repro-nul.patra";   # run from the repository root after mkdir -p build
+    xunlink(path);
+    xunlink("build/p3c-libs/nul.patra.wal");
+    var db = patra_open(path);
+    pr("open", db != 0);
+    pr("create", patra_exec(db, "CREATE TABLE t (id STR, n INT)"));
+    var id: u8[4];
+    store8(&id, 110); store8(&id + 1, 0); store8(&id + 2, 120); store8(&id + 3, 0);
+    var st = patra_prepare(db, "INSERT INTO t (id, n) VALUES (?, 7)");
+    pr("bind \"n\" NUL \"x\" (3 bytes)", patra_bind_text(st, 0, &id, 3));
+    pr("insert", patra_exec_prepared(db, st));
+    patra_finalize(st);
+    pr("rows WHERE id = its 3 bytes", count_where(db, &id, 3));
+    pr("rows WHERE id = \"n\" (1 byte)", count_where(db, "n", 1));
+    pr("rows WHERE id = \"n\" NUL \"y\" (3 bytes)", count_where(db, "n\0y", 3));
+    patra_close(db);
+    xunlink(path);
+    return 0;
+}
+var rc = main();
+syscall(60, rc);

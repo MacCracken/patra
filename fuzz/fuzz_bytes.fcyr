@@ -66,7 +66,7 @@ fn _row_chain_head(fd): i64 {
     if (patra_hdr_read(fd, hdr) == PATRA_OK) {
         var root = load64(_tbl_entry(hdr, 0) + TBL_ROOT);
         if (page_read_checked(fd, hdr, root, buf) == PATRA_OK) {
-            if (load64(buf + DP_TYPE) == PAGE_DATA) {
+            if (load32(buf + DP_TYPE) == PAGE_DATA) {
                 if (load64(buf + DP_NROWS) == 1) {
                     var off = row_col_size(COL_STR);   # column 0 is the STR hash
                     if (row_read_bytes_len(buf + DP_DATA, off) == _g_sz) {

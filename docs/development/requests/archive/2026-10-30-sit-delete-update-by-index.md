@@ -1,3 +1,21 @@
+> **SHIPPED v1.17.1 (2026-12-11).** `DELETE` and `UPDATE` plan their `WHERE` through the indexes as
+> `SELECT` does — one `=`, a range, an `AND` with either, or an `OR` of `=` — and visit only the data
+> pages the index names. Both of the request's concerns shaped it. *Compaction*: a page is compacted and
+> its survivors' entries repointed exactly as before; what a walk of the chain knew and a visit by index
+> does not is the page *before* one that empties, so in a transaction the emptied page takes its successor's
+> rows instead (`_tbl_pull`); an autocommit statement, which a kill can cut short, finds that page by walking. *Trust*: an index entry that outlived its row could lead a `DELETE` into another table,
+> so data pages now record their owner and a writer follows an entry only to its own table's
+> ([ADR-0007](../../../adr/0007-data-page-owner.md)). A table written by an older patra takes the fast
+> path once its pages have been written once. A `DELETE` or `UPDATE` that matches nothing no longer
+> writes or syncs the header, and a `DELETE` no longer costs the next `INSERT` a walk to the table's end.
+>
+> Measured with sit's table, ext4 on an SSD, N inserts then N statements in one transaction: `DELETE`
+> 4,000 rows **3,636 → 296 ms**, `UPDATE` **5,497 → 184 ms**. Instructions per statement are flat:
+> `DELETE` 132,970 at 500 rows and 142,812 at 4,000 (1.17.0: 703,262 and 3,623,520); `UPDATE` 62,976 and
+> 64,898 (995,140 and 6,597,388).
+> `test_dml_through_an_index` counts pages read (reverting the plan fails it) and runs 1,900 random
+> statements against an unindexed twin; `test_dml_never_follows_a_stale_entry` covers ownership.
+
 # `DELETE` / `UPDATE … WHERE <indexed column> = <value>` scan the whole table — OPEN
 
 **Status:** 🟡 **OPEN.**

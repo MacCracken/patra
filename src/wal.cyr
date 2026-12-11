@@ -6,11 +6,11 @@
 #
 # File format (1.5.3+; v4 since 1.13.8; v2/v3 accepted on recovery, best-effort):
 #   [0..3]       magic "PTWA" (0x41575450 little-endian)
-#   [4..7]       version (2)
+#   [4..7]       version
 #   [8..15]      salt1 (i64, fresh per transaction)
 #   [16..23]     salt2 (i64, fresh per transaction)
 #   [24..31]     dbid  (i64, the owning database's HDR_DBID; v4+)
-#   [24..]       records, each 4112 bytes:
+#   [32..]       records, each 4112 bytes ([24..] in v2/v3, which have no dbid):
 #                  [0..7]       page_num (i64; -1 = the header at offset 0)
 #                  [8..4103]    before-image page (4096 bytes)
 #                  [4104..4111] djb2-derived hash of (salt1, pg, data, salt2)
@@ -58,7 +58,8 @@ enum WalSlot {
     WS_SALT2 = 56;
     WS_DBID = 64;
     WS_WRITES = 72;      # page writes attempted this transaction (1.16.2)
-    WS_SZ = 80;
+    WS_PGC0 = 80;        # HDR_PGCOUNT at BEGIN (1.17.1, wal_set_pgcount)
+    WS_SZ = 88;
     # Concurrent transactions on distinct databases in one process. Eight is
     # far past any consumer's shape; exhausting it is reported, never silently
     # ignored, because silently proceeding is precisely the old defect.
@@ -123,6 +124,7 @@ fn _wal_claim(db_fd): i64 {
         store64(found + WS_NLOG, 0);
         store64(found + WS_OVERFLOW, 0);
         store64(found + WS_WRITES, 0);
+        store64(found + WS_PGC0, 0x7FFFFFFFFFFFFFFF);
     }
     return found;
 }
@@ -146,10 +148,16 @@ fn wal_forget(db_fd): i64 {
     return 0;
 }
 
-# Release a slot, keeping its grown dedup list for reuse by the next
-# transaction on the same fd (it is freed with the handle in patra_close).
+# Release a slot and its set of logged pages. 1.17.1: it went on holding its
+# largest size in the slot — a comment here said patra_close freed it, and
+# nothing did — so each of the eight slots kept as much as its largest
+# transaction had needed for the life of the process. (issue 2026-12-09, from
+# bhava)
 fn _wal_release(slot): i64 {
     if (slot == 0) { return 0; }
+    _pt_free(load64(slot + WS_PAGES));
+    store64(slot + WS_PAGES, 0);
+    store64(slot + WS_CAP, 0);
     store64(slot + WS_WALFD, 0 - 1);
     store64(slot + WS_NLOG, 0);
     store64(slot + WS_OVERFLOW, 0);
@@ -162,10 +170,11 @@ fn _wal_release(slot): i64 {
 }
 
 enum WalConst {
-    # Initial capacity of the per-transaction dedup list. NOT a ceiling —
-    # the list grows (wal_log_page) so a transaction is never forced past the
-    # point where its before-images can be logged. It was a hard cap until
-    # v1.13.4, which made an over-64-page transaction silently unrollback-able.
+    # Initial size of the set of pages a transaction has logged (_wal_seen), a
+    # power of two. NOT a ceiling — it grows (_wal_grow) so a transaction is
+    # never forced past the point where its before-images can be logged. It was
+    # a hard cap until v1.13.4, which made an over-64-page transaction silently
+    # unrollback-able.
     WAL_INIT_PAGES = 64;
     WAL_REC_SZ = 4112;
     WAL_HDR_SZ = 32;
@@ -264,8 +273,31 @@ fn _wal_hash(pg, page_data, salt1, salt2): i64 {
     return h ^ salt2;
 }
 
+# Give up a wal_start that failed after it made (or emptied) the WAL file: the
+# file goes too (1.17.1). Left behind, an empty or headerless `<db>.wal` was
+# refused, and kept, by every later statement — each one opening and reading it,
+# every reader taking LOCK_EX to do so — until the next transaction or an
+# operator removed it. Nothing of value is in it: the caller holds LOCK_EX and
+# has already replayed any WAL that held a transaction. Returns `r`.
+fn _wal_start_fail(slot, wfd, wal_path, r): i64 {
+    sys_close(wfd);
+    _wal_release(slot);
+    xunlink(wal_path);
+    return r;
+}
+
 # Begin WAL logging for a transaction
 fn wal_start(db_fd, wal_path, dbid): i64 {
+    # 1.14.0: claim a slot keyed by this database's fd. A second transaction on
+    # the SAME fd is a caller error (patra_begin already returns early when
+    # DB_TX is set), and a full table is reported rather than silently sharing
+    # another database's WAL, which is the defect this table replaced.
+    # 1.17.1: before the file is opened, so a refusal leaves none behind.
+    wal_slots_init();
+    var slot = _wal_find(db_fd);
+    if (slot == 0) { slot = _wal_claim(db_fd); }
+    if (slot == 0) { return PATRA_ERR_FULL; }
+
     var wfd = file_open(wal_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 384);
     # file_open (io): portable — bridges agnos's namelen + AO_* flag ABI. The
     # base flags were the x86_64 number 578 until 1.15.0, which on Darwin
@@ -281,11 +313,13 @@ fn wal_start(db_fd, wal_path, dbid): i64 {
     # fix: a 202-byte victim file became 12,368 bytes of WAL beginning `PTWA`,
     # and the commit path's unlink then removed the symlink rather than the
     # victim, leaving the damage in place and the evidence gone.
-    if (wfd < 0) { return PATRA_ERR_IO; }
+    if (wfd < 0) { _wal_release(slot); return PATRA_ERR_IO; }
     # 1.16.2: a WAL must be a regular file. A FIFO at the path opens (O_RDWR,
     # non-blocking) but cannot seek, and its records would only fill a pipe.
+    # Not ours, so it stays.
     if (xlseek(wfd, 0, 0) < 0) {
         sys_close(wfd);
+        _wal_release(slot);
         return PATRA_ERR_IO;
     }
     # 1.17.0: created 0600 (it was 0644 — page images readable by every user on
@@ -293,30 +327,20 @@ fn wal_start(db_fd, wal_path, dbid): i64 {
     # target can tell them, before a byte is written (file.cyr _pt_match_mode).
     # A leftover WAL that O_TRUNC reused is set the same way. (issue 2026-11-05)
     _pt_match_mode(db_fd, wfd);
-
-    # 1.14.0: claim a slot keyed by this database's fd. A second transaction on
-    # the SAME fd is a caller error (patra_begin already returns early when
-    # DB_TX is set), and a full table is reported rather than silently sharing
-    # another database's WAL, which is the defect this table replaced.
-    wal_slots_init();
-    var slot = _wal_find(db_fd);
-    if (slot == 0) { slot = _wal_claim(db_fd); }
-    if (slot == 0) { sys_close(wfd); return PATRA_ERR_FULL; }
     store64(slot + WS_WALFD, wfd);
 
-    if (load64(slot + WS_PAGES) == 0) {
-        var pl = _pt_alloc(WAL_INIT_PAGES * 8);
-        if (pl == 0) { sys_close(wfd); _wal_release(slot); return PATRA_ERR_IO; }
-        store64(slot + WS_PAGES, pl);
-        store64(slot + WS_CAP, WAL_INIT_PAGES);
-    }
+    _pt_free(load64(slot + WS_PAGES));           # 0, unless this fd never finished its last
+    store64(slot + WS_PAGES, 0);
+    var pl = _pt_alloc(WAL_INIT_PAGES * 8);
+    if (pl == 0) { return _wal_start_fail(slot, wfd, wal_path, PATRA_ERR_IO); }
+    _pt_zero(pl, WAL_INIT_PAGES * 8);
+    store64(slot + WS_PAGES, pl);
+    store64(slot + WS_CAP, WAL_INIT_PAGES);
     store64(slot + WS_NLOG, 0);
     store64(slot + WS_OVERFLOW, 0);
     store64(slot + WS_WRITES, 0);
 
-    if (_wal_gen_salts(slot) != 0) {
-        sys_close(wfd); _wal_release(slot); return PATRA_ERR_IO;
-    }
+    if (_wal_gen_salts(slot) != 0) { return _wal_start_fail(slot, wfd, wal_path, PATRA_ERR_IO); }
 
     # Write WAL header: magic + version + salt1 + salt2 + owning dbid.
     #
@@ -325,21 +349,34 @@ fn wal_start(db_fd, wal_path, dbid): i64 {
     # rollback refuse to replay it — meaning an unreported failure here is a
     # transaction that believes it is protected and is not. Fail the start
     # instead; patra_begin propagates it.
-    var hdr = _pt_alloc(WAL_HDR_SZ);
-    if (hdr == 0) { sys_close(wfd); _wal_release(slot); return PATRA_ERR_IO; }
-    memset(hdr, 0, WAL_HDR_SZ);
-    store32(hdr, WAL_MAGIC);
-    store32(hdr + 4, WAL_VER);
-    store64(hdr + 8, load64(slot + WS_SALT1));
-    store64(hdr + 16, load64(slot + WS_SALT2));
-    store64(hdr + 24, dbid);
-    var hw = sys_write(wfd, hdr, WAL_HDR_SZ);
-    _pt_free(hdr);
-    if (hw != WAL_HDR_SZ) { sys_close(wfd); _wal_release(slot); return PATRA_ERR_IO; }
+    var hdr[32];                     # WAL_HDR_SZ
+    store64(&hdr, 0);
+    store32(&hdr, WAL_MAGIC);
+    store32(&hdr + 4, WAL_VER);
+    store64(&hdr + 8, load64(slot + WS_SALT1));
+    store64(&hdr + 16, load64(slot + WS_SALT2));
+    store64(&hdr + 24, dbid);
+    if (sys_write(wfd, &hdr, WAL_HDR_SZ) != WAL_HDR_SZ) {
+        return _wal_start_fail(slot, wfd, wal_path, PATRA_ERR_IO);
+    }
     # 1.14.0: make the WAL's directory ENTRY durable, not just its contents.
     # Without this the log can be missing after exactly the crash it exists for.
     _pt_sync_dir(wal_path);
     return PATRA_OK;
+}
+
+# Tell the open transaction how many pages the database had at BEGIN (1.17.1).
+# A page at or past that count needs no before-image: the header that rollback
+# and recovery restore does not count it, so nothing reads it, and page_alloc
+# clears it before it is used again. _wal_log_page_inner then logs none, where
+# it wrote 4 KB of zeros and synced the WAL for each — one sync per page a
+# transaction added. Without this call (a direct wal_start) every page is
+# logged. (request 2026-10-30, from sit 1.13.0)
+fn wal_set_pgcount(db_fd, n): i64 {
+    var slot = _wal_find(db_fd);
+    if (slot == 0) { return 0; }
+    store64(slot + WS_PGC0, n);
+    return 0;
 }
 
 # Returns 1 if WAL logging is active
@@ -351,7 +388,7 @@ fn wal_is_active(db_fd): i64 {
 }
 
 # Nonzero if a write of the open transaction could not be logged: 1 when the
-# dedup list could not grow, 2 for an I/O or allocation failure (1.16.2).
+# set of logged pages could not grow, 2 for an I/O or allocation failure (1.16.2).
 fn wal_overflowed(db_fd): i64 {
     var slot = _wal_find(db_fd);
     if (slot == 0) { return 0; }
@@ -378,6 +415,47 @@ fn wal_mark_failed(db_fd, r): i64 {
     return 0;
 }
 
+# The pages a transaction has logged are a hash set: WS_CAP words at WS_PAGES,
+# linear probing, 0 = empty (page 0 is never logged; the header is -1), at most
+# half full. 1.17.1 — it was a list, walked for every page write, so a
+# transaction that changes many of a database's pages cost their number squared.
+
+# Where `page` is in the set, or the empty place it would go.
+fn _wal_set_at(pages, cap, page): i64 {
+    var i = (page * 2654435761) & (cap - 1);
+    while (1) {
+        var v = load64(pages + i * 8);
+        if (v == page || v == 0) { return i; }
+        i = (i + 1) & (cap - 1);
+    }
+    return 0;
+}
+
+# Has this transaction logged `page`?
+fn _wal_seen(slot, page): i64 {
+    var pages = load64(slot + WS_PAGES);
+    if (load64(pages + _wal_set_at(pages, load64(slot + WS_CAP), page) * 8) == page) { return 1; }
+    return 0;
+}
+
+# Make room in the set for one more page. 0, or 1 when memory was refused.
+fn _wal_grow(slot): i64 {
+    var cap = load64(slot + WS_CAP);
+    if ((load64(slot + WS_NLOG) + 1) * 2 <= cap) { return 0; }
+    var npages = _pt_alloc(cap * 16);
+    if (npages == 0) { return 1; }
+    _pt_zero(npages, cap * 16);
+    var pages = load64(slot + WS_PAGES);
+    for (var i = 0; i < cap; i = i + 1) {
+        var v = load64(pages + i * 8);
+        if (v != 0) { store64(npages + _wal_set_at(npages, cap * 2, v) * 8, v); }
+    }
+    _pt_free(pages);
+    store64(slot + WS_PAGES, npages);
+    store64(slot + WS_CAP, cap * 2);
+    return 0;
+}
+
 # Log before-image of a page (called from page_write).
 #
 # Returns PATRA_OK, or an error the caller MUST honour by not modifying the
@@ -385,7 +463,7 @@ fn wal_mark_failed(db_fd, r): i64 {
 # durable BEFORE the page it protects changes; if we cannot make that true,
 # the only safe move is to refuse the write. (audit 2026-08-18 S1-1, S1-3)
 #
-# Bookkeeping (_wal_pages / _wal_nlog) is updated only AFTER the record is
+# Bookkeeping (WS_PAGES / WS_NLOG) is updated only AFTER the record is
 # durable, so a failed attempt never marks a page as logged.
 fn _wal_log_page_inner(db_fd, page_num): i64 {
     # No slot => no open transaction on this database. Auto-commit writes are
@@ -397,40 +475,22 @@ fn _wal_log_page_inner(db_fd, page_num): i64 {
     if (wfd < 0) { return PATRA_OK; }
     # Every attempt counts, logged before or not (wal_writes).
     store64(slot + WS_WRITES, load64(slot + WS_WRITES) + 1);
+    # 1.17.1: a page this transaction added to the file (wal_set_pgcount).
+    if (page_num >= load64(slot + WS_PGC0)) { return PATRA_OK; }
     # Already logged this transaction — the first before-image is the one to keep.
-    # Linear scan: O(n) per page, O(n^2) per transaction. Fine at realistic
-    # transaction sizes; if a consumer ever runs very large transactions this
-    # wants a hash set.
+    if (_wal_seen(slot, page_num) != 0) { return PATRA_OK; }
     var nlog = load64(slot + WS_NLOG);
-    var pages = load64(slot + WS_PAGES);
-    for (var i = 0; i < nlog; i = i + 1) {
-        if (load64(pages + i * 8) == page_num) { return PATRA_OK; }
-    }
-    # Grow the dedup list rather than capping the transaction. The old fixed
-    # 64-page cap set a flag, returned 0, and let page_write modify the page
-    # anyway — so any transaction touching more than 64 pages was silently
-    # unrollback-able, and patra_rollback reported success after restoring only
-    # the first 64. Refusing the write instead is not an option: callers ignore
-    # page_write's return, and a failed page_alloc write leaves a garbage page
-    # whose DP_NEXT makes tbl_insert's tail-walk spin. So we simply do not run
-    # out. _wal_overflow now only trips if the growth itself fails.
-    if (nlog >= load64(slot + WS_CAP)) {
-        var ncap = load64(slot + WS_CAP) * 2;
-        var npages = _pt_alloc(ncap * 8);
-        if (npages == 0) { store64(slot + WS_OVERFLOW, 1); return PATRA_ERR_FULL; }
-        memcpy(npages, pages, nlog * 8);
-        _pt_free(pages);
-        pages = npages;
-        store64(slot + WS_PAGES, npages);
-        store64(slot + WS_CAP, ncap);
-    }
+    # Grow the set rather than capping the transaction: the old fixed 64-page cap
+    # let page_write modify the page anyway, and patra_rollback reported success
+    # after restoring only the first 64. A refusal here is a page not written.
+    if (_wal_grow(slot) != 0) { store64(slot + WS_OVERFLOW, 1); return PATRA_ERR_FULL; }
 
     var buf = _pt_alloc(WAL_REC_SZ);
     # 1.16.2: checked (it was a memset through 0). A refusal is a before-image
     # that could not be logged, which page_write already handles: the page is
     # not written.
     if (buf == 0) { return PATRA_ERR_IO; }
-    memset(buf, 0, WAL_REC_SZ);
+    _pt_zero(buf, WAL_REC_SZ);
     store64(buf, page_num);
     if (_pt_seek(db_fd, _wal_rec_offset(page_num)) < 0) {
         _pt_free(buf);
@@ -455,7 +515,17 @@ fn _wal_log_page_inner(db_fd, page_num): i64 {
     }
     store64(buf + 8 + PAGE_SIZE,
       _wal_hash(page_num, buf + 8, load64(slot + WS_SALT1), load64(slot + WS_SALT2)));
-    if (sys_write(wfd, buf, WAL_REC_SZ) != WAL_REC_SZ) {
+    # 1.17.1: each record goes to its own place, after the `nlog` logged ones,
+    # rather than wherever the last write left the file offset. A record the
+    # disk took only part of (ENOSPC) left the offset inside it, and every later
+    # record — its page then modified — was written out of step: the rollback
+    # this transaction was bound for stopped at the torn one and restored none
+    # of them.
+    if (_pt_seek(wfd, WAL_HDR_SZ + nlog * WAL_REC_SZ) < 0) {
+        _pt_free(buf);
+        return PATRA_ERR_IO;
+    }
+    if (_pt_write(wfd, buf, WAL_REC_SZ) != WAL_REC_SZ) {
         _pt_free(buf);
         return PATRA_ERR_IO;
     }
@@ -470,7 +540,8 @@ fn _wal_log_page_inner(db_fd, page_num): i64 {
     }
     _pt_free(buf);
 
-    store64(pages + nlog * 8, page_num);
+    var pages = load64(slot + WS_PAGES);
+    store64(pages + _wal_set_at(pages, load64(slot + WS_CAP), page_num) * 8, page_num);
     store64(slot + WS_NLOG, nlog + 1);
     return PATRA_OK;
 }
@@ -513,9 +584,12 @@ fn wal_log_hdr(db_fd): i64 { return wal_log_page(db_fd, WAL_HDR_PAGE); }
 # 1.16.2: returns PATRA_ERR_IO when the data pages' sync fails, with the slot,
 # its fd and the WAL left as they were. That sync was unchecked, and the WAL —
 # the transaction's only undo record — was unlinked over pages that may not
-# have reached the disk. patra_commit rolls the transaction back from it. The
-# WAL fd's own sync stays unchecked: wal_log_page synced every record as it was
-# written.
+# have reached the disk. patra_commit rolls the transaction back from it.
+#
+# 1.17.1: the WAL is not synced here any more (wal_log_page synced every record
+# as it wrote it, and the file is about to go), and a WAL that could not be
+# removed is not a commit: PATRA_ERR_IO, the WAL on disk as it was, and the next
+# statement on any handle replays it (_wal_retire).
 fn wal_commit(db_fd, wal_path): i64 {
     var slot = _wal_find(db_fd);
     if (slot == 0) { return PATRA_OK; }
@@ -523,14 +597,35 @@ fn wal_commit(db_fd, wal_path): i64 {
     if (db_fd >= 0) {
         if (_pt_fdatasync(db_fd) < 0) { return PATRA_ERR_IO; }
     }
-    if (wfd >= 0) {
-        _pt_fdatasync(wfd);
-        sys_close(wfd);
-    }
+    if (wfd >= 0) { sys_close(wfd); }
     _wal_release(slot);
-    xunlink(wal_path);
-    _pt_sync_dir(wal_path);
-    return PATRA_OK;
+    return _wal_retire(wal_path);
+}
+
+# Make sure the WAL at `wal_path` is never replayed again: remove it, or, when
+# it cannot be removed, empty it (an empty WAL is refused). PATRA_ERR_IO when
+# neither can be done (1.17.1).
+#
+# ⚠ Every unlink of a WAL discarded its result. In a directory made read-only
+# after BEGIN (the database and its WAL still writable), COMMIT synced its
+# pages, failed to remove the WAL and answered PATRA_OK — and the next
+# statement on any handle found the WAL, took it for a crashed transaction's and
+# undid the commit.
+fn _wal_retire(wal_path): i64 {
+    if (xunlink(wal_path) == 0) {
+        _pt_sync_dir(wal_path);
+        return PATRA_OK;
+    }
+    var fd = file_open(wal_path, O_RDWR | O_TRUNC | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 0);
+    if (fd >= 0) {
+        _pt_fdatasync(fd);
+        sys_close(fd);
+        return PATRA_OK;
+    }
+    # Someone else removed it already: gone is gone.
+    if (wal_exists(wal_path) == 0) { return PATRA_OK; }
+    _pt_err("patra: a finished WAL could not be removed or emptied");
+    return PATRA_ERR_IO;
 }
 
 # Verify the WAL header and load its salts. Returns the WAL version (>= 2),
@@ -604,8 +699,7 @@ fn wal_rollback(db_fd, wal_path): i64 {
     if (hv == 0 - PATRA_ERR_MAGIC) {
         sys_close(wfd);
         _wal_release(slot);
-        xunlink(wal_path);
-        _pt_sync_dir(wal_path);
+        _wal_retire(wal_path);
         return PATRA_ERR_MAGIC;
     }
     # 1.16.2: a header that could not be READ, and a refused record buffer, keep
@@ -628,6 +722,7 @@ fn wal_rollback(db_fd, wal_path): i64 {
     # an ENOSPC or a short write during rollback was permanent corruption
     # reported as success. Track it, keep the WAL, and tell the caller.
     var failed = 0;
+    var restored = 0;
     while (done == 0) {
         var nr = sys_read(wfd, buf, WAL_REC_SZ);
         # 1.16.2: a read ERROR is a failed restore, not the end of the log.
@@ -639,13 +734,17 @@ fn wal_rollback(db_fd, wal_path): i64 {
         if (want != got) { done = 1; continue; }
         if (_pt_seek(db_fd, _wal_rec_offset(pg)) < 0) { failed = 1; done = 1; continue; }
         if (sys_write(db_fd, buf + 8, PAGE_SIZE) != PAGE_SIZE) { failed = 1; done = 1; continue; }
+        restored = restored + 1;
     }
     _pt_free(buf);
+    # 1.17.1: this transaction knows how many pages it logged, so a log that
+    # ends before them all — a record damaged on disk — is a restore that did
+    # not complete, not the end of the log.
+    if (restored < load64(slot + WS_NLOG)) { failed = 1; }
     # 1.16.2: a failed sync leaves the restore as incomplete as a failed write
     # does — the before-images may not be on disk — so the WAL is kept.
     if (_pt_fdatasync(db_fd) < 0) { failed = 1; }
     sys_close(wfd);
-    var overflowed = load64(slot + WS_OVERFLOW);
     _wal_release(slot);
     # KEEP the WAL when the restore did not complete: it is the only record of
     # the pages still to undo, and the next patra_open re-runs recovery from
@@ -654,15 +753,12 @@ fn wal_rollback(db_fd, wal_path): i64 {
         _pt_err("patra: WAL rollback incomplete — WAL kept for recovery");
         return PATRA_ERR_IO;
     }
-    xunlink(wal_path);
-    _pt_sync_dir(wal_path);
-    # Backstop: if any before-image went unlogged this transaction, the restore
-    # above is INCOMPLETE and the database is left part-rolled-back. Growth
-    # makes this unreachable short of an allocation failure, but reporting
-    # success after a partial restore is exactly the defect this replaced —
-    # patra_commit already reported it, patra_rollback did not.
-    if (overflowed != 0) { return PATRA_ERR_FULL; }
-    return 0;
+    # 1.17.1: PATRA_OK here means the transaction is undone, and it is one
+    # whose write was refused, too: page_write never writes a page whose
+    # before-image was not logged, so every page it changed has been restored.
+    # This answered PATRA_ERR_FULL for such a transaction, a false alarm
+    # (roadmap, found at 1.17.0). patra_commit still reports the refusal.
+    return _wal_retire(wal_path);
 }
 
 # What wal_recover found. A failed replay is `0 - 1` (the WAL is kept).
@@ -681,7 +777,8 @@ enum WalRecover {
 
 # 1 if a WAL file exists at `wal_path`, else 0. The reader path's probe
 # (1.16.0): a reader holds only LOCK_SH, so it cannot replay what it finds; it
-# asks first, and escalates to LOCK_EX only when there is something to replay.
+# asks first, and escalates to LOCK_EX only when there is something to replay
+# (or when it cannot tell — _wal_open_unsure — and the replay attempt must say).
 # Same O_NOFOLLOW open as wal_recover, so a symlink planted at the path reads
 # as "no WAL" here exactly as it does there.
 # O_NONBLOCK for every open of the WAL path, where a FIFO can stand at it
@@ -700,9 +797,40 @@ fn _wal_open_nb(): i64 {
     return 0;
 }
 
+# Did an open of the WAL path fail without saying that no WAL is there (1.17.1)?
+# Out of descriptors, an I/O error, or a WAL this process may not read: the
+# crashed writer was another user, or the file's mode was changed. All of them
+# were taken for "no WAL", and the statement went on to read — or write over —
+# the dead transaction's pages. ENOENT, and ELOOP for a symlink planted at the
+# path, do mean there is none to replay. So does EACCES when the name itself
+# cannot be looked up: the directory is closed to a process that opened the
+# database before it gave up its privileges, and it goes on working. Where the
+# target has no errno table (Windows, agnos) every failure means none.
+fn _wal_open_unsure(wal_path, e): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (e == 0 - EMFILE) { return 1; }
+    if (e == 0 - ENFILE) { return 1; }
+    if (e == 0 - EIO) { return 1; }
+    if (e == 0 - EACCES) {
+        var st[STAT_BUFSZ];
+        if (xstat(wal_path, &st) == 0) { return 1; }
+    }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (e == 0 - EMFILE) { return 1; }
+    if (e == 0 - ENFILE) { return 1; }
+    if (e == 0 - EIO) { return 1; }
+    if (e == 0 - EACCES) {
+        var st[STAT_BUFSZ];
+        if (xstat(wal_path, &st) == 0) { return 1; }
+    }
+    #endif
+    return 0;
+}
+
 fn wal_exists(wal_path): i64 {
     var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 0);
-    if (wfd < 0) { return 0; }
+    if (wfd < 0) { return _wal_open_unsure(wal_path, wfd); }
     sys_close(wfd);
     return 1;
 }
@@ -742,7 +870,11 @@ fn wal_recover(db_fd, wal_path, dbid, pgcount): i64 {
     # v4 dbid binding is the real defence against a foreign WAL; this closes
     # the path-level half.
     var wfd = file_open(wal_path, O_RDONLY | O_NOFOLLOW | _wal_open_nb() | _pt_cloexec(), 0);
-    if (wfd < 0) { return WAL_RECOVER_NONE; }
+    if (wfd < 0) {
+        if (_wal_open_unsure(wal_path, wfd) == 0) { return WAL_RECOVER_NONE; }
+        _pt_err("patra: a WAL is present but cannot be opened for recovery");
+        return 0 - 1;
+    }
     # 1.14.0: recovery has no transaction slot, so it verifies into its own
     # 3-word scratch (salt1, salt2, dbid) rather than into module globals.
     # 1.16.0: a refused scratch allocation is a FAILED recovery (WAL kept), not
@@ -823,7 +955,7 @@ fn wal_recover(db_fd, wal_path, dbid, pgcount): i64 {
         _pt_err("patra: WAL recovery incomplete — WAL kept for retry");
         return 0 - 1;
     }
-    xunlink(wal_path);
-    _pt_sync_dir(wal_path);
+    # 1.17.1: a WAL that stays would be replayed over whatever is written next.
+    if (_wal_retire(wal_path) != PATRA_OK) { return 0 - 1; }
     return WAL_RECOVER_DONE;
 }

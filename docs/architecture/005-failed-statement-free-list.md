@@ -54,7 +54,7 @@ could be refused, a failure path — which runs exactly when memory is short —
 would leave a written page listed. So:
 
 - **`page_free` falls back to `_pt_spare_free`**, a page `patra_init` reserves,
-  and `_bytes_free_chain` / `tbl_unappend` take their scratch page from
+  and `_bytes_free_chain` takes its scratch page from
   `_pt_scratch_page`, which falls back to `_pt_spare_scratch`
   (`src/file.cyr`).
 - **`_bt_mut_walk`** (DELETE's and UPDATE's index removal and repointing) falls
@@ -65,8 +65,8 @@ would leave a written page listed. So:
   index has moved.
 - **A B-tree split reserves everything first** (`_bt_reserve`): the push-up's
   buffers (one set, reused level by level) and exactly the pages the split will
-  take — the leaf's right half, one per full ancestor, a new root when every
-  ancestor is full. A refusal returns them and the tree is untouched. Before
+  take — the leaf's right half, one per full ancestor, one more when the root
+  itself splits. A refusal returns them and the tree is untouched. Before
   1.16.2 each level allocated after the level below had been written, so a
   refusal part-way up left a half-leaf no parent pointed to: other rows' index
   entries, lost by a failed INSERT.
@@ -90,8 +90,8 @@ marks the transaction and COMMIT rolls it back.
   after every refusal point and fails on a page that is not free.
 - **Don't make a give-back path allocate**, or nest two users of the same spare:
   `_pt_scratch_free` the copy before freeing chains (`tbl_update` does).
-- **Don't call `_bt_push_up` outside `btree_insert`'s split**: it takes its
-  buffers and pages from the reservation.
+- **Don't call `_bt_split` without `_bt_reserve`**: it takes its buffers and
+  pages from the reservation.
 
 ## 1.17.0: a page write that fails
 
@@ -127,3 +127,35 @@ rows. What the rules guarantee is that the caller is told, and that the file
 opens with a well-formed free list and readable values.
 `test_statements_report_failed_writes` checks exactly that (note 004).
 
+## 1.17.1: what no longer needs an undo
+
+Some of the failures above are gone rather than handled.
+
+- **ALTER ADD / DROP COLUMN** builds the whole new table — data pages, index
+  trees, schema page — beside the old one, syncs it, and switches with one write
+  of the header (`_alter_rebuild`). A failure before that write gives the new
+  pages back (`_alter_undo`) and the table is as it was; after it, only frees
+  remain. Rule 2 is satisfied by there being no old page written at all before
+  the switch. If the switch's own commit fails, nothing is freed: whichever
+  header the next statement reads, its table is whole.
+- **A B-tree split** writes both halves of every node that splits to *new* pages,
+  and the first ancestor with room — or the root, which keeps its page for the
+  life of the index — over in place (`_bt_split`). That write is the only one to
+  a page the tree already had, so before it the tree is the old one and after it
+  the new one. `_bt_reserve` takes two pages for each node that splits; a failure
+  gives them all back. The left half used to go back over the node itself, before
+  the parent knew of the right one.
+- **DROP TABLE** leaves the directory first, on disk, and frees its pages after.
+- **INSERT** makes a row's index entries before it writes the row, so an index
+  that refuses it has nothing to take back (`tbl_insert`; `tbl_unappend` is
+  gone).
+
+A page the file grows by is counted in the header on disk as it is taken
+(`_page_count_first`, autocommit only), before anything names it. "A page beyond
+the on-disk page count is harmless", above, held for a *failed* statement; for a
+*killed* one the page was linked and uncounted, and the next statement was given
+it. Now a kill leaks it.
+
+A failed **read** is reported like a failed write (note 006):
+`test_statements_report_failed_reads`, the third sweep. The fourth,
+`test_killed_autocommit_statements`, ends the process before each page write.

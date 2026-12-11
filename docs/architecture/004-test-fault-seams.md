@@ -127,3 +127,20 @@ only free pages, and every TEXT / BYTES value read. The rules above apply to
 both seams: never armed outside `tests/`, not thread-safe, and the check stays
 inside the function every caller goes through.
 
+## 1.17.1: every page read, a short write, and a kill
+
+- **`_pt_read_fail_pages`** (default 0): when 1, `page_read`'s reads go through
+  `_pt_read` too, so the read seam counts and fails *page reads*. Off, it sees
+  before-image reads only, as above. `test_statements_report_failed_reads` sweeps
+  it over eleven of the scenarios: a statement whose read failed must fail, or
+  have done all its work without that page. Armed with a skip count no test
+  reaches, it is also how the tests **count** the pages a statement reads
+  (`_rd_on` / `_rd_off`), which is what "does not read the whole table" is
+  checked with: a page count does not depend on the host's load.
+- **The WAL's record write** goes through `_pt_write`, keyed on the WAL's own fd.
+- **`_pt_write_fail_short`** (default 0): the failing write first lands that many
+  bytes, as on a disk that fills part-way through one. **Negative, the process
+  exits there instead** — killed between two writes, which no error return can
+  stand for, since the code after a failed write still runs.
+  `test_killed_autocommit_statements` forks a child per page write of each of
+  fifteen statements and has the parent reopen what it left.

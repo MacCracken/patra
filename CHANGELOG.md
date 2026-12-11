@@ -5,6 +5,163 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.1] - 2026-12-11 — a deep audit: a rolled-back INSERT's page, a mistyped WHERE, a kill between two writes; UPDATE and DELETE use the indexes; byte loops gone
+
+Patch release. A P(-1) sweep over all twelve modules: every line of `src/` read, each suspicion reproduced on
+1.17.0 before it was touched, each fix landed with a test that fails without it. It closes bhava's issue, both
+open sit requests, and ten items of the roadmap. Three independent reviewers then attacked the result, each on its
+own copy, and found five more defects, most of them in this release's own changes (the order in which an autocommit
+statement writes, once UPDATE and DELETE trust an index; the B-tree split, since rebuilt as one write). All five are
+fixed, and the reviewers' fuzzers pass on the final code.
+
+Gates: **2,497 assertions** (was 2,224) · `patra_uninit` 24 / 24 · raw-include 6 / 6 · 8 / 8 fuzz (`fuzz_btree`
+gains random damage to a two-level tree, which 1.17.0 fails) · 46 benchmarks · libro 15 / 15 · vidya 19 / 19 · fmt +
+lint 0-warn. aarch64 under `qemu-aarch64` 2,497 / 2,497, 24 / 24, 8 / 8 fuzz; the Windows build under wine
+2,329 / 2,329 and 24 / 24 (its Linux-only rows compile out); the library cross-builds for agnos and both macOS
+targets. `src/` is 11,096 lines (was 11,148). cyrius pin unchanged at **6.7.18**; demo **249,720 B** DCE-on /
+384,888 B DCE-off (was 232,768 / 372,032).
+
+1.17.0 and 1.17.1 can take turns on one file: 32 files, each handed between the two 14 times at random, 400 random
+statements a turn over three indexes, each answer checked against an unindexed twin table, and 87 turns ended by a
+kill inside a transaction that the next version recovered — no disagreement.
+
+### Breaking
+
+- **Anything after the end of a statement is `PATRA_ERR_SYNTAX`**; one or more `;` may end it. Whatever followed
+  the last clause used to be dropped and the rest run: `DELETE FROM t WEHRE id = 2` was `DELETE FROM t`, emptied the
+  table and answered `PATRA_OK`; `INSERT … VALUES (1), (2)` stored one row; `DELETE … LIMIT 1` deleted every match;
+  `SELECT * FROM a, b` read `a`; of two statements in one string the first ran. *Migration*: send one statement
+  per call. No statement in the 16 sibling projects that use patra changes its answer (333 checked).
+- **A `STR` value holding a NUL is `PATRA_ERR_PARAM`** — prepared `INSERT`, `UPDATE SET`, a `WHERE` value (a
+  `SELECT` returns 0), `patra_insert_row`. It was stored whole and compared up to the NUL, so its own bytes did not
+  find it and its prefix did. `LIKE` patterns, `TEXT` and `BYTES` are unaffected; SQL text cannot carry a NUL.
+  *Migration*: use `TEXT` or `BYTES`. (issue 2026-12-09, from bhava)
+- **`SUM` past an i64 fails the query** (0); it wrapped. A sum that only passes out of range and back is right.
+- **An `AUTOINCREMENT` column holding the largest i64 refuses the next `INSERT`** with `PATRA_ERR_FULL`; the id
+  wrapped to the most negative one.
+- **`patra_prepare` refuses a statement with more than 32 placeholders**, what a handle can bind (see *Security*).
+- **ALTER ADD / DROP COLUMN needs room in the file for a second copy of the table** while it runs; the old pages
+  are free afterwards and the next ALTER reuses them.
+- **A statement whose lock cannot be had fails** (`PATRA_ERR_IO`, a query 0) on Linux, macOS and Windows; it went
+  ahead without one. agnos is unchanged.
+
+### Fixed — rows lost, or in the wrong table
+
+- **An `INSERT` after a `ROLLBACK` could be lost, or written into another table's page.** The handle remembers each
+  table's last page, stamped with a commit generation. A rollback rewinds the generation and gave the page back,
+  and kept the memory: once later statements brought the number back up, the next `INSERT` into that table went
+  to a page that was now free, or another table's schema page, and answered `PATRA_OK`.
+- **`COMMIT` could answer `PATRA_OK` and be undone by the next statement.** The result of removing the WAL was
+  discarded. In a directory made read-only after `BEGIN`, the WAL stayed, the next statement on any handle took it
+  for a crashed transaction's, and replayed it. A WAL that cannot be removed is now emptied, and if that fails too
+  the commit fails (`_wal_retire`).
+- **`DROP COLUMN` left the `AUTOINCREMENT` marker where it was.** With the marked column gone, or one before it, the
+  marker named a neighbour: an `INSERT` wrote the next id into the front of a `STR`, or over a `TEXT` value's page
+  number, whose row then named another row's text and freed it when deleted.
+- **A WAL record cut short by a full disk lost the ones after it.** The file offset was left inside it, later
+  records were written out of step, and the rollback the transaction was bound for stopped there. Each record now
+  goes to its own offset, and a rollback that restores fewer pages than were logged says so.
+- **`ALTER ADD` / `DROP COLUMN` that failed part-way lost the rows it had not reached.** It read the table into
+  memory, freed its pages and inserted the rows again over them. It now builds the whole new table beside the old
+  one — pages, every index, schema page — and switches with one write of the header, in autocommit too
+  (architecture note 005). It also needs two pages of memory where it needed a copy of the table.
+- **A process killed inside an autocommit statement** could leave an index missing other rows' entries (a B-tree
+  split wrote the left half back over the node before the parent knew of the right), two indexes or tables sharing
+  pages (a page was linked before the header counted it, and was given out again), or a dropped table's directory
+  entry naming free pages. A split is now one write to the tree, its halves on new pages; the page count reaches
+  the file before anything names the page; `DROP TABLE` leaves the directory first; and each statement writes a
+  page, its index entries and its header in an order that leaves every row findable. Running the same statement
+  again completes it. `test_killed_autocommit_statements` kills 15 statements before each of their page writes.
+- **A page that could not be read was taken for the one read before it.** `pg_alloc` recycles buffers uncleared, and
+  the result was discarded at some twenty sites: a `SELECT` returned rows twice, an `UPDATE` wrote them over the
+  unreadable page, `DROP TABLE` followed them into another table — each answering success. All of it now goes
+  through one checked walk (architecture note 006), and the failure is reported. (roadmap, 1.17.0 review)
+- **An index root moves to a new page no more** when it splits, so the schema page is not rewritten for it; when
+  that second write failed, half the index was lost. (roadmap, 1.17.0 review)
+- **Two processes opening a missing database at the same time**: one of them could be refused (57 of 1,600 opens in
+  an 8-process test). A new database's directory entry is also synced, as a WAL's has been since 1.14.0.
+- **The opt-in page cache served stale pages** when two databases were open and another process wrote one of them:
+  the cache had one generation for all of them. It has one per database now. A copy of a database, which carries
+  the original's id, no longer shares its pages. (roadmap)
+
+### Fixed — wrong answers and failures
+
+- A WAL that is there but cannot be opened (its owner's mode, no descriptors left, an I/O error) fails the statement;
+  it was taken for no WAL, and the dead transaction's pages were read, and written over.
+- `patra_rollback` answers `PATRA_OK` when it has restored everything, a transaction that held a refused write
+  included; it answered `PATRA_ERR_FULL`. (roadmap)
+- A lookup whose index cannot be read, or does not agree with the rows, scans the table. A bad index page silently
+  left its rows out.
+- `patra_insert_row` refuses a negative `STR` length (it stored an empty value); it and `patra_bind_text` a length
+  with a 0 address. `patra_exec(db, 0)`, `patra_query(db, 0)` and `patra_open(0)` fail instead of faulting.
+- A lock wait cut short by a signal is resumed; the statement went ahead without the lock.
+- **JSONL**: `jsonl_get_*` finds a key only where a key is — `{"who": "role", "n": 7, "role": 5}` answered 7 for
+  `role`, so a value chose which field was read — and not in a nested object; a string runs past its escaped quotes;
+  9223372036854775808 is refused (it came back as the most negative i64). An append after one that was cut short
+  starts a new line instead of joining it. A read that fails returns 0 rather than lines of heap. `jsonl_count`
+  counts what `jsonl_read` returns. `jsonl_lines_*` accept 0 and an index out of range.
+- A `BEGIN` that fails leaves no empty WAL behind. A WAL slot keeps no memory between transactions. (issue
+  2026-12-09, from bhava)
+
+### Security
+
+- **A negative key count in a B-tree page was written through.** Every reader clamped the count from above; from a
+  damaged or crafted file a negative one made an `INSERT` store its key far before the buffer — a crash, or a heap
+  write at a chosen offset. Nodes are now read through one function that checks type, count and owner.
+- **A crafted index root could have `DROP TABLE` free another table's pages**, and a tree naming one page twice put
+  it on the free list twice, or kept the walk going 64¹⁰ times inside the lock. A free-list link out of range
+  reached the header, and the file could not be opened again.
+- **`patra_bind_*` could write past the end of a prepared statement**: 34 placeholders fit the parser (an `UPDATE`'s
+  SET list needs no commas), and the handle has room for 32.
+
+### Performance
+
+By instructions retired (user space, `perf_event_open`), 1.17.0 → 1.17.1 on the same toolchain; the host was shared,
+so wall clock is given where a disk matters. Most of it is `_pt_zero` / `_pt_copy`: the stdlib's `memset` / `memcpy`
+are byte loops, one 4 KB clear costing 110,000 instructions. Keywords are matched by length, and `WHERE` columns
+resolved once per statement instead of once per row.
+
+| | 1.17.0 | 1.17.1 | |
+|---|---:|---:|---:|
+| SQL `INSERT` (INT, STR) | 203,361 | 43,822 | 4.6× |
+| `INSERT` in a transaction, two STR and an index | 308,010 | 56,539 | 5.4× |
+| `AUTOINCREMENT` `INSERT`, 1,000 to 2,000 rows | 282,363 | 50,576 | 5.6× |
+| `patra_insert_row`, 10 KB of BYTES | 1,073,338 | 72,954 | 14.7× |
+| point `SELECT` by index | 193,559 | 37,881 | 5.1× |
+| `SELECT *`, 1,000 rows | 15,896,428 | 1,108,065 | 14.3× |
+| `SELECT` filtered on an unindexed column, 1,000 rows | 10,405,490 | 333,535 | 31× |
+| `ORDER BY`, 1,000 rows | 46,594,708 | 7,402,850 | 6.3× |
+| `SELECT * … LIMIT 1`, 1,000 rows | 15,906,296 | 28,183 | 564× |
+| `COUNT(*) WHERE id = 5`, 1,000 rows | 998,163 | 37,096 | 27× |
+| `DELETE` by an indexed STR, 400 to 800 rows | 1,612,987 | 190,050 | 8.5× |
+| `UPDATE` by an indexed STR, 400 to 800 rows | 2,478,416 | 118,986 | 21× |
+| tokenize + parse | 262,401 | 34,479 | 7.6× |
+
+- **`UPDATE` and `DELETE` look their rows up through the indexes** — one `=`, a range, or an `OR` of `=` — and visit
+  only those pages ([ADR-0007](docs/adr/0007-data-page-owner.md)). sit's table on ext4, inserts and statements in one
+  transaction: 4,000 deletes by path 3,636 → 296 ms, 4,000 updates 5,497 → 183 ms; the cost per statement no longer grows
+  with the table. (request 2026-10-30, from sit 1.13.0)
+- **A page a transaction adds is not logged**, so a large `INSERT` transaction syncs its WAL a few times instead of
+  once per page (1,000 rows: 169 → 3). 10,000 rows into sit's table on ext4: 3,534 → 201 ms. `COMMIT` syncs the database
+  once, not twice. The set of logged pages is a hash set. (request 2026-10-30, from sit 1.13.0)
+- `COUNT`, `SUM`, `MIN`, `MAX` use an index; `LIMIT` without `ORDER BY` stops at its last row; the next
+  `AUTOINCREMENT` id comes from the index instead of a scan of the table; an equality on one index is preferred to a
+  range on another; a result buffer is no longer cleared first. (roadmap ×4)
+- An `UPDATE` or `DELETE` that matches nothing writes and syncs nothing.
+- In the 46 benchmarks (best of 12 interleaved runs), 43 are level or faster, a 1,000-row `SELECT` 3.8× and a
+  transaction's `INSERT` 4.6×. `jsonl_append_1k` is **slower**, 2.8 → 3.2 µs: it checks for a torn last line, one more
+  system call. `jsonl_read_1k` is 55.0 → 57.6 µs. `delete_50` is level. Table:
+  [BENCHMARKS.md](docs/development/BENCHMARKS.md).
+
+### Changed
+
+- A data page records its table, and a B-tree node its tree, in the upper half of its type word, which earlier
+  versions do not read. A table written by an older patra uses the index for `UPDATE` / `DELETE` once its pages have
+  been written once.
+- `INSERT` and `patra_insert_row` share one path (`_row_insert`), as do the two ALTERs (`_alter_rebuild`) and the
+  nine loops over a table's pages (`_dp_step`). The 440-line query function is a dozen short ones.
+- Removed, internal: `tbl_scan`, `tbl_drop`, `tbl_unappend`, `_bt_push_up`, `_max_int_col`, `_stmt_unlock`.
+
 ## [1.17.0] - 2026-12-07 — every open issue closed: named indexes and an ordered index walk, failed page writes reported, private files, cyrius 6.7.18
 
 Minor release: the cyrius **6.7.18** pin, and all seven open consumer-filed issues — two from sit

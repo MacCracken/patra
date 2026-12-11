@@ -9,13 +9,17 @@ enum BtConst {
     # order-64 tree deep enough to matter holds billions of keys, so this
     # ceiling cannot reject a real query.
     BT_MAX_NODES = 1000000;
-    # The budget after a node could not get a buffer (1.16.2). The budget only
-    # counts down to 0, so this value never occurs otherwise.
+    # The budget after a walk that could not visit a node it had to (1.16.2).
+    # The budget only counts down to 0, so this value never occurs otherwise.
     BT_WALK_FAILED = 0 - 1;
 }
 
+# BT_OWNER (1.17.1) is the upper half of the type word, as DP_OWNER is a data
+# page's: the page number of the tree's root, which never moves, or 0 = not
+# recorded (docs/adr/0007-data-page-owner.md).
 enum BtOff {
     BT_TYPE = 0;
+    BT_OWNER = 4;
     BT_LEAF = 8;
     BT_NKEYS = 16;
     BT_KEYS = 24;
@@ -93,12 +97,13 @@ enum BtSplitCtx {
     SX_PATH = 0;        # BT_MAX_DEPTH + 1 page numbers, root first, leaf last
     SX_PNK = 88;        # BT_MAX_DEPTH key counts (internal nodes only)
     SX_PDEPTH = 168;    # entries in SX_PATH
-    SX_RSV = 176;       # reserved page numbers, BT_MAX_DEPTH + 2 at most
-    SX_NRSV = 272;
-    SX_SB = 280;        # push-up page buffer
-    SX_SK = 288;        # its 64 temp keys
-    SX_SC = 296;        # its 65 temp children
-    SX_SZ = 304;
+    SX_OWN = 176;       # the tree's BT_OWNER
+    SX_NRSV = 184;
+    SX_RSV = 192;       # reserved page numbers, 2 for each node on the path
+    SX_SB = 368;        # a page buffer for the ancestors
+    SX_SK = 376;        # 64 temp keys
+    SX_SC = 384;        # 65 temp children (or a leaf's 64 refs)
+    SX_SZ = 392;
 }
 
 # 1.16.2: 1 when the last btree_insert / btree_remove_ref / btree_update_ref
@@ -121,6 +126,66 @@ fn _bt_err_set(v): i64 {
     return 0;
 }
 
+# ── Node access (1.17.1) ────────────────────
+
+# Read B-tree node `pg` into `buf`: PATRA_OK; PATRA_ERR_PAGE for a page number
+# out of range, a page that is not a B-tree node, or one whose key count no node
+# can have; PATRA_ERR_IO for a failed read. Everything that descends a tree
+# reads through this, so BT_NKEYS is 0..BT_MAX_KEYS in every node it uses.
+#
+# ⚠ The count was clamped from above at eight places and from below at one. A
+# negative one, off a damaged or crafted page, made _bt_leaf_ins store its key
+# that many words before the buffer: an INSERT died with SIGSEGV, or wrote over
+# the heap. And no reader looked at BT_TYPE, though every node has carried it
+# since the first release — a child pointer naming another table's data page was
+# a "leaf" to DROP TABLE, which freed it.
+#
+# `own` is the tree's owner, its root's BT_OWNER, and a node that records
+# another one is refused, too: another index's, reached through a link that a
+# power loss in autocommit kept while it lost the header that counted the page,
+# so the page was given out again. 0 for the root, or when the root records none
+# — a tree from before 1.17.1, or one whose root such a patra has since moved —
+# and a node that records none is accepted.
+fn _bt_load(fd, hdr, pg, buf, own): i64 {
+    var r = page_read_checked(fd, hdr, pg, buf);
+    if (r != PATRA_OK) { return r; }
+    if (load32(buf + BT_TYPE) != PAGE_BTREE) { return PATRA_ERR_PAGE; }
+    if (own != 0) {
+        var bo = load32(buf + BT_OWNER);
+        if (bo != 0 && bo != own) { return PATRA_ERR_PAGE; }
+    }
+    var nk = load64(buf + BT_NKEYS);
+    if (nk < 0) { return PATRA_ERR_PAGE; }
+    if (nk > BT_MAX_KEYS) { return PATRA_ERR_PAGE; }
+    return PATRA_OK;
+}
+
+# The first of a node's `nk` keys that is >= key (nk if none): the first leaf
+# entry a lookup of `key` can want, and the first child that can hold it.
+# Binary search; a node's keys are in order, and were scanned from the start.
+fn _bt_lower(buf, nk, key): i64 {
+    var lo = 0;
+    var hi = nk;
+    while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (load64(buf + BT_KEYS + mid * 8) < key) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
+# The first key that is > key: the child an insert of `key` descends to.
+fn _bt_upper(buf, nk, key): i64 {
+    var lo = 0;
+    var hi = nk;
+    while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (load64(buf + BT_KEYS + mid * 8) <= key) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    return lo;
+}
+
 # ── Create ────────────────────
 
 # Create empty B-tree (single leaf root), returns page number
@@ -136,8 +201,9 @@ fn btree_create(fd, hdr): i64 {
         pg_free(buf);
         return 0;
     }
-    memset(buf, 0, PAGE_SIZE);
-    store64(buf + BT_TYPE, PAGE_BTREE);
+    _pt_zero(buf, PAGE_SIZE);
+    store32(buf + BT_TYPE, PAGE_BTREE);
+    store32(buf + BT_OWNER, pg & 0x7FFFFFFF);
     store64(buf + BT_LEAF, 1);
     # 1.16.2: checked. A refused write left the page as it was — off the free
     # list, a free-list node still — and its number was returned as an empty
@@ -151,76 +217,41 @@ fn btree_create(fd, hdr): i64 {
 
 # ── Find leaf (records path) ────────────────────
 
-fn _bt_find_leaf(fd, hdr, root, key, sx): i64 {
+# Descend to the leaf an insert of `key` belongs in, recording the path in `sx`.
+# Returns its page number with the leaf itself left in `buf` (1.17.1; the caller
+# read the page a second time), or 0 when the descent failed: a node that could
+# not be read, or is not one (_bt_load), or a tree deeper than BT_MAX_DEPTH —
+# malformed, or a cycle. 0 is never a B-tree page, so it is an unambiguous
+# failure: until v1.14.0 a page number came back, and btree_insert wrote leaf
+# structure over whatever it named. (audit 2026-08-18 S2-6) The root was read
+# unchecked until 1.17.1.
+fn _bt_find_leaf(fd, hdr, root, key, sx, buf): i64 {
     var d = 0;
     store64(sx + SX_PDEPTH, 0);
     var pg = root;
-    var buf = pg_alloc();
-    if (buf == 0) { return 0; }        # 1.16.2: checked
-    page_read(fd, pg, buf);
-
+    if (_bt_load(fd, hdr, pg, buf, 0) != PATRA_OK) { return 0; }
+    var own = load32(buf + BT_OWNER);
+    store64(sx + SX_OWN, own);
     while (load64(buf + BT_LEAF) == 0) {
-        if (d >= BT_MAX_DEPTH) {
-            # Depth cap reached: malformed tree or a cycle. Returning the
-            # current page used to be described as harmless ("the caller's
-            # key-match logic will find nothing") — but the caller is
-            # btree_insert, which writes LEAF structure into whatever it gets
-            # back, corrupting an internal node. 0 is never a valid B-tree
-            # page, so it is an unambiguous failure signal.
-            # (audit 2026-08-18 S2-6)
-            pg_free(buf);
-            return 0;
-        }
-        store64(sx + SX_PATH + d * 8, pg);
+        if (d >= BT_MAX_DEPTH) { return 0; }
         var nk = load64(buf + BT_NKEYS);
-        if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
+        store64(sx + SX_PATH + d * 8, pg);
         store64(sx + SX_PNK + d * 8, nk);
         d = d + 1;
-        store64(sx + SX_PDEPTH, d);
-        var ci = nk;
-        var ff = 0;
-        for (var i = 0; i < nk; i = i + 1) {
-            if (ff == 0) {
-                if (key < load64(buf + BT_KEYS + i * 8)) {
-                    ci = i;
-                    ff = 1;
-                }
-            }
-        }
-        pg = load64(buf + BT_VALS + ci * 8);
-        if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) {
-            # Child is out of range or unreadable. `root` was returned here,
-            # which is itself an internal node in any tree deeper than one
-            # level — same corruption as above. (audit 2026-08-18 S2-6)
-            pg_free(buf);
-            return 0;
-        }
+        pg = load64(buf + BT_VALS + _bt_upper(buf, nk, key) * 8);
+        if (_bt_load(fd, hdr, pg, buf, own) != PATRA_OK) { return 0; }
     }
     store64(sx + SX_PATH + d * 8, pg);
     store64(sx + SX_PDEPTH, d + 1);
-    pg_free(buf);
     return pg;
 }
 
 # ── Insert into non-full leaf ────────────────────
 
+# `buf` is a node _bt_load accepted, with room (BT_NKEYS < BT_MAX_KEYS).
 fn _bt_leaf_ins(buf, key, val): i64 {
     var nk = load64(buf + BT_NKEYS);
-    # CLAMP: BT_NKEYS is read off a disk page, so a torn write or a hostile
-    # file controls it. Every *reader* clamped; the mutation paths did not,
-    # and used it as a loop bound while filling fixed-size buffers.
-    # (audit 2026-08-18 S1-5)
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    var pos = nk;
-    var ff = 0;
-    for (var i = 0; i < nk; i = i + 1) {
-        if (ff == 0) {
-            if (key <= load64(buf + BT_KEYS + i * 8)) {
-                pos = i;
-                ff = 1;
-            }
-        }
-    }
+    var pos = _bt_lower(buf, nk, key);
     var j = nk - 1;
     while (j >= pos) {
         store64(buf + BT_KEYS + (j + 1) * 8, load64(buf + BT_KEYS + j * 8));
@@ -237,95 +268,53 @@ fn _bt_leaf_ins(buf, key, val): i64 {
 # Position of child page `child` in an internal node's BT_VALS (0..nk), or -1.
 #
 # A separator belongs immediately after the child it was split out of, and that
-# child is identified by PAGE NUMBER, not by key. Deriving the position from the
-# key instead is wrong whenever the key ties an existing separator — see the
-# comment on _bt_int_ins.
+# child is identified by PAGE NUMBER, not by key. ⚠ 1.14.0: deriving the place
+# from the key — the first `sep < keys[i]` — is WRONG when the separator EQUALS
+# the one already sitting immediately right of the split child: the strict `<`
+# skips past it, the new key and page are spliced one slot too far right, and
+# the child between them is stranded between two IDENTICAL separators, claiming
+# the empty range [S,S] while holding keys up to the next separator.
+#
+# Nothing is corrupted; the subtree becomes UNREACHABLE, for lookups and for
+# remove_ref / update_ref alike, while a full scan still finds the rows.
+# Reachable from ordinary SQL: a leaf's left half can be entirely one value (the
+# separator is its 33rd entry), so 33+ copies of a leaf's minimum make S its own
+# upper separator; equal keys then route RIGHT, that leaf fills with keys
+# strictly below S, and its next median is S again — the tie. Repro: 41 rows
+# id=100, 23 rows id=200, then 32 rows id=1 — 96 rows, plain INSERTs, every
+# statement PATRA_OK — and `WHERE id = 200` returned 0 while a scan returned 23.
 fn _bt_child_pos(buf, nk, child): i64 {
-    var found = 0 - 1;
     for (var i = 0; i <= nk; i = i + 1) {
-        if (found < 0) {
-            if (load64(buf + BT_VALS + i * 8) == child) { found = i; }
-        }
+        if (load64(buf + BT_VALS + i * 8) == child) { return i; }
     }
-    return found;
-}
-
-# Insert `key` at key-slot `pos` and `rchild` at child-slot `pos + 1`.
-#
-# ⚠ 1.14.0: `pos` is now supplied by the caller, which derives it from the page
-# number of the child that split. This function used to re-derive it by scanning
-# BT_KEYS for the first `key < keys[i]` — and that is WRONG when the separator
-# EQUALS the separator already sitting immediately right of the split child: the
-# strict `<` skips past it and returns pos+1, so the new key and page are spliced
-# one slot too far right and the pre-existing child between them is stranded
-# between two IDENTICAL separators, i.e. claiming the empty range [S,S] while
-# actually holding keys up to the next separator.
-#
-# Nothing is corrupted; the subtree becomes UNREACHABLE. Both readers
-# (_bt_rwalk, _bt_mut_walk) start at the child after the count of separators
-# < lo, so they skip it for every key above S, and _bt_find_leaf reaches it for
-# no key at all — so remove_ref/update_ref cannot repair or tombstone it either.
-# A full scan still finds the rows, so an indexed SELECT silently disagrees with
-# a scan over the same data.
-#
-# Reachable from ordinary SQL: a leaf's left half can be entirely one value
-# (btree_insert takes sep = tk[32]), so 33+ copies of a leaf's minimum make S its
-# own upper separator; equal keys then route RIGHT, that leaf fills with keys
-# strictly below S, and its next median is S again — the tie.
-# Repro: 41 rows id=100, 23 rows id=200, then 32 rows id=1 — 96 rows, plain
-# INSERTs, every statement PATRA_OK — and `WHERE id = 200` returned 0 while a
-# scan returned 23.
-fn _bt_int_ins(buf, pos, key, rchild): i64 {
-    var nk = load64(buf + BT_NKEYS);
-    # CLAMP: BT_NKEYS is read off a disk page, so a torn write or a hostile
-    # file controls it. Every *reader* clamped; the mutation paths did not,
-    # and used it as a loop bound while filling fixed-size buffers.
-    # (audit 2026-08-18 S1-5)
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    if (pos < 0) { pos = nk; }
-    if (pos > nk) { pos = nk; }
-    var j = nk - 1;
-    while (j >= pos) {
-        store64(buf + BT_KEYS + (j + 1) * 8, load64(buf + BT_KEYS + j * 8));
-        j = j - 1;
-    }
-    store64(buf + BT_KEYS + pos * 8, key);
-    j = nk;
-    while (j >= pos + 1) {
-        store64(buf + BT_VALS + (j + 1) * 8, load64(buf + BT_VALS + j * 8));
-        j = j - 1;
-    }
-    store64(buf + BT_VALS + (pos + 1) * 8, rchild);
-    store64(buf + BT_NKEYS, nk + 1);
+    return 0 - 1;
 }
 
 # ── Split reservation (1.16.2) ───────────────
 #
 # A split used to allocate level by level, writing each level before asking for
-# the next one's buffers and page. A refusal part-way up abandoned the split
-# with the lower levels already written: the leaf's right half on a page its
-# parent never learned of, its keys gone from every lookup — other rows' index
-# entries, lost by an INSERT that failed. btree_insert now takes everything
-# the whole split needs before its first write: the push-up's buffers (one set
-# serves every level, used one level at a time) and exactly the pages it will
-# use — the leaf's right half, one per full ancestor, and a new root when every
-# ancestor is full. A refusal gives them back in reverse order, which restores
-# the free list exactly, and the tree is untouched. All of it is held in the
-# insert's split context (BtSplitCtx).
-# Give back what _bt_reserve took: unused pages in reverse order, then buffers.
-fn _bt_unreserve(fd, hdr, sx): i64 {
-    var n = load64(sx + SX_NRSV);
-    while (n > 0) {
-        n = n - 1;
-        page_free(fd, hdr, load64(sx + SX_RSV + n * 8));
+# the next one's buffers and page, so a refusal part-way up left the lower
+# levels written and no parent that knew of them. btree_insert now takes
+# everything the whole split needs before its first write: one set of buffers,
+# used a level at a time, and exactly the pages — two for each node that splits,
+# the leaf and every full ancestor up to the first that has room. All of it is
+# held in the insert's split context (BtSplitCtx).
+
+# Give back the buffers, and the pages too when the split did not go through:
+# nothing names them. In the reverse of the order they were taken, which
+# restores the free list exactly.
+fn _bt_unreserve(fd, hdr, sx, failed): i64 {
+    if (failed != 0) {
+        var n = load64(sx + SX_NRSV);
+        while (n > 0) {
+            n = n - 1;
+            page_free(fd, hdr, load64(sx + SX_RSV + n * 8));
+        }
     }
     store64(sx + SX_NRSV, 0);
     pg_free(load64(sx + SX_SB));
     _pt_free(load64(sx + SX_SK));
     _pt_free(load64(sx + SX_SC));
-    store64(sx + SX_SB, 0);
-    store64(sx + SX_SK, 0);
-    store64(sx + SX_SC, 0);
     return 0;
 }
 
@@ -340,316 +329,186 @@ fn _bt_reserve(fd, hdr, sx): i64 {
     if (load64(sx + SX_SB) == 0) { ok = 0; }
     if (load64(sx + SX_SK) == 0) { ok = 0; }
     if (load64(sx + SX_SC) == 0) { ok = 0; }
-    if (ok == 0) { _bt_unreserve(fd, hdr, sx); return 1; }
-    var need = 1;
-    var full = 1;
+    if (ok == 0) { _bt_unreserve(fd, hdr, sx, 1); return 1; }
+    var need = 2;
     var lv = load64(sx + SX_PDEPTH) - 2;
     while (lv >= 0) {
-        if (full == 1) {
-            if (load64(sx + SX_PNK + lv * 8) >= BT_MAX_KEYS) { need = need + 1; }
-            else { full = 0; }
-        }
-        lv = lv - 1;
+        if (load64(sx + SX_PNK + lv * 8) >= BT_MAX_KEYS) { need = need + 2; lv = lv - 1; }
+        else { lv = 0 - 1; }
     }
-    if (full == 1) { need = need + 1; }
-    var n = 0;
-    while (n < need) {
+    for (var n = 0; n < need; n = n + 1) {
         var pg = page_alloc(fd, hdr);
-        if (pg == 0) { _bt_unreserve(fd, hdr, sx); return 1; }
+        if (pg == 0) { _bt_unreserve(fd, hdr, sx, 1); return 1; }
         store64(sx + SX_RSV + n * 8, pg);
-        n = n + 1;
-        store64(sx + SX_NRSV, n);
+        store64(sx + SX_NRSV, n + 1);
     }
     return 0;
 }
 
-# A reserved page, or page_alloc's if the reservation ran short (0 = none).
-fn _bt_take(fd, hdr, sx): i64 {
-    var n = load64(sx + SX_NRSV);
-    if (n == 0) { return page_alloc(fd, hdr); }
-    store64(sx + SX_NRSV, n - 1);
-    return load64(sx + SX_RSV + (n - 1) * 8);
+# Does the leaf in `buf` hold the entry (key, val)?
+fn _bt_leaf_has(buf, key, val): i64 {
+    var nk = load64(buf + BT_NKEYS);
+    var i = _bt_lower(buf, nk, key);
+    while (i < nk) {
+        if (load64(buf + BT_KEYS + i * 8) != key) { return 0; }
+        if (load64(buf + BT_VALS + i * 8) == val) { return 1; }
+        i = i + 1;
+    }
+    return 0;
 }
 
-# ── Push separator to parent ───────────────
+# ── Building nodes ───────────────
 
-fn _bt_push_up(fd, hdr, root, left_pg, sep, right_pg, sx): i64 {
-    var depth = load64(sx + SX_PDEPTH);
-    if (depth <= 1) {
-        # left_pg is the root — create new root
-        # 1.14.0: see btree_create. Returning `root` unchanged abandons the
-        # split rather than writing a new root over the header page; the caller
-        # keeps a consistent (if unsplit) tree.
-        # 1.16.2: buffer and page come from the split's reservation.
-        var nb = load64(sx + SX_SB);
-        var nr = _bt_take(fd, hdr, sx);
-        if (nr == 0) { _bt_err_set(1); return root; }
-        memset(nb, 0, PAGE_SIZE);
-        store64(nb + BT_TYPE, PAGE_BTREE);
-        store64(nb + BT_LEAF, 0);
-        store64(nb + BT_NKEYS, 1);
-        store64(nb + BT_KEYS, sep);
-        store64(nb + BT_VALS, left_pg);
-        store64(nb + BT_VALS + 8, right_pg);
-        # 1.17.0: checked, as is every write below. A write that failed was
-        # reported as an index that took its key (btree.cyr's writes discarded
-        # all ten results); _bt_err makes the caller fail the statement, and
-        # inside a transaction COMMIT rolls it back. Outside one a split that
-        # fails part-way has no undo, but the caller is no longer told it worked.
-        if (page_write(fd, nr, nb) != PATRA_OK) {
-            page_free(fd, hdr, nr);
-            _bt_err_set(1);
-            return root;
-        }
-        return nr;
-    }
+# `buf` becomes a leaf of tree `own` with `n` entries (keys at `ks`, refs at
+# `vs`).
+fn _bt_leaf_node(buf, own, ks, vs, n): i64 {
+    _pt_zero(buf, PAGE_SIZE);
+    store32(buf + BT_TYPE, PAGE_BTREE);
+    store32(buf + BT_OWNER, own);
+    store64(buf + BT_LEAF, 1);
+    store64(buf + BT_NKEYS, n);
+    _pt_copy(buf + BT_KEYS, ks, n * 8);
+    _pt_copy(buf + BT_VALS, vs, n * 8);
+    return 0;
+}
 
-    var par_pg = load64(sx + SX_PATH + (depth - 2) * 8);
-    var pb = load64(sx + SX_SB);
-    page_read(fd, par_pg, pb);
-    var nk = load64(pb + BT_NKEYS);
-    # CLAMP: BT_NKEYS is read off a disk page, so a torn write or a hostile
-    # file controls it. Every *reader* clamped; the mutation paths did not,
-    # and used it as a loop bound while filling fixed-size buffers.
-    # (audit 2026-08-18 S1-5)
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-
-    # The separator goes immediately after the child that split. Fall back to
-    # the old key-derived position only if left_pg is not in this node at all,
-    # which means the page is corrupt — no worse than before, and not silent.
-    var cpos = _bt_child_pos(pb, nk, left_pg);
-    if (cpos < 0) {
-        cpos = nk;
-        var cf = 0;
-        for (var ci = 0; ci < nk; ci = ci + 1) {
-            if (cf == 0) {
-                if (sep < load64(pb + BT_KEYS + ci * 8)) { cpos = ci; cf = 1; }
-            }
-        }
-    }
-
-    if (nk < BT_MAX_KEYS) {
-        _bt_int_ins(pb, cpos, sep, right_pg);
-        if (page_write(fd, par_pg, pb) != PATRA_OK) { _bt_err_set(1); }
-        return root;
-    }
-
-    # Parent full — split internal node
-    var tk = load64(sx + SX_SK);
-    var tc = load64(sx + SX_SC);
-
-    # Position for sep — same rule as the non-full path above: it belongs
-    # immediately after the child that split, located by page number.
-    var pos = cpos;
-
-    # Build temp keys (64)
-    var ti = 0;
-    for (var i = 0; i < nk; i = i + 1) {
-        if (i == pos) {
-            store64(tk + ti * 8, sep);
-            ti = ti + 1;
-        }
-        store64(tk + ti * 8, load64(pb + BT_KEYS + i * 8));
-        ti = ti + 1;
-    }
-    if (pos == nk) { store64(tk + ti * 8, sep); ti = ti + 1; }
-
-    # Build temp children (65)
-    ti = 0;
-    for (var i = 0; i <= nk; i = i + 1) {
-        store64(tc + ti * 8, load64(pb + BT_VALS + i * 8));
-        ti = ti + 1;
-        if (i == pos) {
-            store64(tc + ti * 8, right_pg);
-            ti = ti + 1;
-        }
-    }
-
-    # Split: left [0..30] (31 keys, 32 children), mid=31, right [32..63] (32 keys, 33 children)
-    var mid = 31;
-    var mid_key = load64(tk + mid * 8);
-
-    # 1.14.0: allocate before committing the truncated parent — same reasoning
-    # as the leaf split above. Written after the page_write, the guard would
-    # have left the parent with BT_NKEYS = 31 and orphaned children 32..64.
-    var rpg = _bt_take(fd, hdr, sx);
-    if (rpg == 0) { _bt_err_set(1); return root; }
-
-    # 1.17.0: the right half is written FIRST, to its own page, and the parent
-    # truncated after — so a failed write leaves the parent whole, as it was,
-    # and only an unreferenced page to give back. In the old order a failed
-    # second write left the parent cut to 31 keys and children 32..64 named by
-    # nothing.
-    # Right in new page. Both halves are rebuilt from `tk` / `tc`, so the
-    # one reserved buffer serves both writes.
-    var rnk = 64 - mid - 1;
-    memset(pb, 0, PAGE_SIZE);
-    store64(pb + BT_TYPE, PAGE_BTREE);
-    store64(pb + BT_LEAF, 0);
-    store64(pb + BT_NKEYS, rnk);
-    for (var i = 0; i < rnk; i = i + 1) {
-        store64(pb + BT_KEYS + i * 8, load64(tk + (mid + 1 + i) * 8));
-    }
-    for (var i = 0; i <= rnk; i = i + 1) {
-        store64(pb + BT_VALS + i * 8, load64(tc + (mid + 1 + i) * 8));
-    }
-    if (page_write(fd, rpg, pb) != PATRA_OK) {
-        page_free(fd, hdr, rpg);
-        _bt_err_set(1);
-        return root;
-    }
-
-    # Left stays in par_pg, laid over the right half in the same buffer (its
-    # header words are already an internal node's). Past the left half's 31
-    # keys and 32 children the page keeps one key and one child of the right
-    # half — beyond BT_NKEYS, where nothing reads, as the old order left the
-    # parent's own stale entries there.
-    store64(pb + BT_NKEYS, mid);
-    for (var i = 0; i < mid; i = i + 1) {
-        store64(pb + BT_KEYS + i * 8, load64(tk + i * 8));
-    }
-    for (var i = 0; i <= mid; i = i + 1) {
-        store64(pb + BT_VALS + i * 8, load64(tc + i * 8));
-    }
-    if (page_write(fd, par_pg, pb) != PATRA_OK) {
-        page_free(fd, hdr, rpg);
-        _bt_err_set(1);
-        return root;
-    }
-
-    store64(sx + SX_PDEPTH, depth - 1);
-    return _bt_push_up(fd, hdr, root, par_pg, mid_key, rpg, sx);
+# `buf` becomes an internal node of `n` keys at `ks` and n + 1 children at `cs`.
+fn _bt_int_node(buf, own, ks, cs, n): i64 {
+    _pt_zero(buf, PAGE_SIZE);
+    store32(buf + BT_TYPE, PAGE_BTREE);
+    store32(buf + BT_OWNER, own);
+    store64(buf + BT_NKEYS, n);
+    _pt_copy(buf + BT_KEYS, ks, n * 8);
+    _pt_copy(buf + BT_VALS, cs, (n + 1) * 8);
+    return 0;
 }
 
 # ── Insert ────────────────────
 
-# Insert key-value into B-tree, returns (possibly new) root
+# Insert key-value into the B-tree rooted at `root`. Returns `root`, which never
+# changes (1.17.1, _bt_split); _bt_err_get says whether the entry went in.
 fn btree_insert(fd, hdr, root, key, val): i64 {
     _bt_err_set(0);
-    var sx[304];                     # BtSplitCtx (SX_SZ)
-    store64(&sx + SX_NRSV, 0);
-    var leaf_pg = _bt_find_leaf(fd, hdr, root, key, &sx);
-    # Descent failed (depth cap or an unreadable child): drop the index entry
-    # rather than write leaf structure over an internal node. The row itself is
-    # still stored; a scan finds it.
-    if (leaf_pg == 0) { _bt_err_set(1); return root; }
+    var sx[392];                     # BtSplitCtx (SX_SZ)
     var buf = pg_alloc();
     if (buf == 0) { _bt_err_set(1); return root; }
-    if (page_read_checked(fd, hdr, leaf_pg, buf) != PATRA_OK) {
-        pg_free(buf);
-        _bt_err_set(1);
-        return root;
-    }
-    # Belt and braces: only ever mutate an actual leaf.
-    if (load64(buf + BT_LEAF) == 0) {
-        pg_free(buf);
-        _bt_err_set(1);
-        return root;
-    }
-    var nk = load64(buf + BT_NKEYS);
-    # CLAMP: BT_NKEYS is read off a disk page, so a torn write or a hostile
-    # file controls it. Every *reader* clamped; the mutation paths did not,
-    # and used it as a loop bound while filling fixed-size buffers.
-    # (audit 2026-08-18 S1-5)
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-
-    if (nk < BT_MAX_KEYS) {
+    # Descent failed: drop the index entry rather than write leaf structure over
+    # whatever is there.
+    var leaf_pg = _bt_find_leaf(fd, hdr, root, key, &sx, buf);
+    if (leaf_pg == 0) { pg_free(buf); _bt_err_set(1); return root; }
+    # 1.17.1: an entry that is there already is there once. A statement killed
+    # after its index entries and before its row (tbl_insert, tbl_update) leaves
+    # them, and the same statement run again would file the row twice.
+    if (_bt_leaf_has(buf, key, val) != 0) { pg_free(buf); return root; }
+    if (load64(buf + BT_NKEYS) < BT_MAX_KEYS) {
         _bt_leaf_ins(buf, key, val);
         if (page_write(fd, leaf_pg, buf) != PATRA_OK) { _bt_err_set(1); }
-        pg_free(buf);
-        return root;
-    }
-
-    # Leaf full — build sorted temp (64 entries)
-    var tk = _pt_alloc(520);
-    var tv = _pt_alloc(520);
-    if (tk == 0) { _pt_free(tv); pg_free(buf); _bt_err_set(1); return root; }
-    if (tv == 0) { _pt_free(tk); pg_free(buf); _bt_err_set(1); return root; }
-    var ins = 0;
-    var ff = 0;
-    for (var i = 0; i < nk; i = i + 1) {
-        if (ff == 0) {
-            if (key <= load64(buf + BT_KEYS + i * 8)) {
-                store64(tk + ins * 8, key);
-                store64(tv + ins * 8, val);
-                ins = ins + 1;
-                ff = 1;
-            }
-        }
-        store64(tk + ins * 8, load64(buf + BT_KEYS + i * 8));
-        store64(tv + ins * 8, load64(buf + BT_VALS + i * 8));
-        ins = ins + 1;
-    }
-    if (ff == 0) {
-        store64(tk + ins * 8, key);
-        store64(tv + ins * 8, val);
-        ins = ins + 1;
-    }
-
-    var split = 32;
-    var sep = load64(tk + split * 8);
-
-    # 1.14.0: allocate the right page BEFORE committing the truncated left
-    # half. The 0-sentinel guard added here first sat AFTER the page_write
-    # below, so abandoning the split on a full file left the leaf written with
-    # BT_NKEYS = 32 and simply dropped keys 32..63 — index entries destroyed by
-    # the very guard meant to protect page 0. Allocating first means the
-    # failure path has modified nothing, and the tree stays exactly as it was.
-    # (Also frees the two 520-byte temporaries, which the first cut leaked.)
-    #
-    # 1.16.2: and every level above it, through _bt_reserve.
-    if (_bt_reserve(fd, hdr, &sx) != 0) {
-        _pt_free(tk);
-        _pt_free(tv);
-        pg_free(buf);
+    } elif (_bt_reserve(fd, hdr, &sx) != 0) {
         _bt_err_set(1);
-        return root;
+    } else {
+        var bad = _bt_split(fd, hdr, key, val, &sx, buf);
+        _bt_unreserve(fd, hdr, &sx, bad);
+        if (bad != 0) { _bt_err_set(1); }
     }
-    var rpg = _bt_take(fd, hdr, &sx);
-
-    # 1.17.0: the right half first, to its new page, then the left half over
-    # the leaf — a failed write leaves the leaf whole and an unreferenced page,
-    # given back, where the old order left the leaf cut to 32 keys and keys
-    # 32..63 in no leaf at all. The leaf is rebuilt from `tk` / `tv`, so `buf`
-    # serves both: the left half is laid over the right in the same buffer,
-    # whose header words are already a leaf's and whose slots past the right
-    # half are already zero. A second memset of the page cost 3,400
-    # instructions per INSERT (one split in 32 rows; memset is a byte loop).
-    memset(buf, 0, PAGE_SIZE);
-    store64(buf + BT_TYPE, PAGE_BTREE);
-    store64(buf + BT_LEAF, 1);
-    var rn = 64 - split;
-    store64(buf + BT_NKEYS, rn);
-    for (var i = 0; i < rn; i = i + 1) {
-        store64(buf + BT_KEYS + i * 8, load64(tk + (split + i) * 8));
-        store64(buf + BT_VALS + i * 8, load64(tv + (split + i) * 8));
-    }
-    var lw = page_write(fd, rpg, buf);
-
-    # Left half stays in leaf_pg. The right half filled slots 0..31 and the
-    # left half overwrites exactly those; 32..63 are the memset's zeros.
-    if (lw == PATRA_OK) {
-        store64(buf + BT_NKEYS, split);
-        for (var i = 0; i < split; i = i + 1) {
-            store64(buf + BT_KEYS + i * 8, load64(tk + i * 8));
-            store64(buf + BT_VALS + i * 8, load64(tv + i * 8));
-        }
-        lw = page_write(fd, leaf_pg, buf);
-    }
-
-    _pt_free(tk);
-    _pt_free(tv);
     pg_free(buf);
-    if (lw != PATRA_OK) {
-        page_free(fd, hdr, rpg);
-        _bt_unreserve(fd, hdr, &sx);
-        _bt_err_set(1);
-        return root;
+    return root;
+}
+
+# Insert into the full leaf at the end of the path, its page in `buf`: 0, or 1
+# with the tree as it was.
+#
+# A node that splits leaves both halves on NEW pages, and its parent takes them
+# in place of it. When the parent is full it splits the same way; the first
+# ancestor with room, or the root, is written over in place. That write is the
+# last one and the only one to a page the tree already had, so it makes the whole
+# split happen at once (1.17.1): before it the tree is the old one, whole, and
+# what was written is named by nothing. The nodes that split are freed after it.
+#
+# ⚠ The left half used to go back over the node itself, before the parent knew
+# of the right one. A process killed there, or a parent that could not be
+# written, left keys 32..63 in a page nothing named: other rows' entries, gone
+# from the index. And a root that split moved to a new page, whose number had to
+# reach the schema page in one more write; when that one failed the schema went
+# on naming the left half. The root now keeps its page for the life of the index.
+fn _bt_split(fd, hdr, key, val, sx, buf): i64 {
+    var own = load64(sx + SX_OWN);
+    var pb = load64(sx + SX_SB);
+    var tk = load64(sx + SX_SK);
+    var tc = load64(sx + SX_SC);
+    var at = load64(sx + SX_PDEPTH) - 1;      # the node splitting, in SX_PATH
+    var got = 0;                              # reserved pages used
+
+    # The leaf's 63 entries with the new one in its place, halved: 32 and 32.
+    var nk = BT_MAX_KEYS;
+    var pos = _bt_lower(buf, nk, key);
+    _pt_copy(tk, buf + BT_KEYS, pos * 8);
+    _pt_copy(tc, buf + BT_VALS, pos * 8);
+    store64(tk + pos * 8, key);
+    store64(tc + pos * 8, val);
+    _pt_copy(tk + (pos + 1) * 8, buf + BT_KEYS + pos * 8, (nk - pos) * 8);
+    _pt_copy(tc + (pos + 1) * 8, buf + BT_VALS + pos * 8, (nk - pos) * 8);
+    var sep = load64(tk + 32 * 8);
+    var lpg = load64(sx + SX_RSV);
+    var rpg = load64(sx + SX_RSV + 8);
+    got = 2;
+    _bt_leaf_node(pb, own, tk + 32 * 8, tc + 32 * 8, 32);
+    if (page_write(fd, rpg, pb) != PATRA_OK) { return 1; }
+    _bt_leaf_node(pb, own, tk, tc, 32);
+    if (page_write(fd, lpg, pb) != PATRA_OK) { return 1; }
+
+    # Up the path: `lpg`, `sep`, `rpg` take the place of the node at `at`.
+    var done = 0;
+    while (done == 0) {
+        if (at == 0) {
+            # The root: a new one over its two halves, in its own page.
+            store64(tk, sep);
+            store64(tc, lpg);
+            store64(tc + 8, rpg);
+            _bt_int_node(pb, own, tk, tc, 1);
+            if (page_write(fd, load64(sx + SX_PATH), pb) != PATRA_OK) { return 1; }
+            done = 1;
+            continue;
+        }
+        var par = load64(sx + SX_PATH + (at - 1) * 8);
+        if (_bt_load(fd, hdr, par, pb, own) != PATRA_OK) { return 1; }
+        nk = load64(pb + BT_NKEYS);
+        pos = _bt_child_pos(pb, nk, load64(sx + SX_PATH + at * 8));
+        if (pos < 0) { return 1; }            # not the page _bt_find_leaf read
+        _pt_copy(tk, pb + BT_KEYS, pos * 8);
+        store64(tk + pos * 8, sep);
+        _pt_copy(tk + (pos + 1) * 8, pb + BT_KEYS + pos * 8, (nk - pos) * 8);
+        _pt_copy(tc, pb + BT_VALS, pos * 8);
+        store64(tc + pos * 8, lpg);
+        store64(tc + (pos + 1) * 8, rpg);
+        _pt_copy(tc + (pos + 2) * 8, pb + BT_VALS + (pos + 1) * 8, (nk - pos) * 8);
+        if (nk < BT_MAX_KEYS) {
+            _bt_int_node(pb, own, tk, tc, nk + 1);
+            if (page_write(fd, par, pb) != PATRA_OK) { return 1; }
+            done = 1;
+            continue;
+        }
+        # Full: left [0..30] (31 keys, 32 children), key 31 goes up, right
+        # [32..63] (32 keys, 33 children).
+        if (got + 2 > load64(sx + SX_NRSV)) { return 1; }
+        lpg = load64(sx + SX_RSV + got * 8);
+        rpg = load64(sx + SX_RSV + (got + 1) * 8);
+        got = got + 2;
+        _bt_int_node(pb, own, tk + 32 * 8, tc + 32 * 8, 32);
+        if (page_write(fd, rpg, pb) != PATRA_OK) { return 1; }
+        _bt_int_node(pb, own, tk, tc, 31);
+        if (page_write(fd, lpg, pb) != PATRA_OK) { return 1; }
+        sep = load64(tk + 31 * 8);
+        at = at - 1;
     }
 
-    var nroot = _bt_push_up(fd, hdr, root, leaf_pg, sep, rpg, &sx);
-    _bt_unreserve(fd, hdr, &sx);
-    return nroot;
+    # Done. The nodes that split, the leaf first, are nobody's now; the root, if
+    # it was one, lives on in its page.
+    var i = load64(sx + SX_PDEPTH) - 1;
+    while (i >= at && i > 0) {
+        page_free(fd, hdr, load64(sx + SX_PATH + i * 8));
+        i = i - 1;
+    }
+    return 0;
 }
 
 # ── Search (all refs for key) ──────────────
@@ -683,6 +542,12 @@ fn btree_search_t(fd, hdr, root, key, out, max, tflag): i64 {
 
 # ── Range scan [lo, hi] — collects refs into out ────────────
 
+# Refs of every entry with lo <= key <= hi, at most `max` of them, in key order.
+# Returns how many, or -1 when the walk could not visit every node it had to —
+# a refused buffer, a page that could not be read or is not a node, a tree too
+# deep or too large to be one — so a short list is never taken for the whole
+# answer: _idx_plan then scans instead. Until 1.17.1 only the refused buffer was
+# reported; an index page with an I/O error silently left its rows out.
 fn _bt_range(fd, hdr, root, lo, hi, out, max): i64 {
     var cnt = 0;
     # 1.14.0: node budget. BT_MAX_DEPTH alone does not bound this walk — at
@@ -692,67 +557,44 @@ fn _bt_range(fd, hdr, root, lo, hi, out, max): i64 {
     # inside the query's flock window, so it hangs every other process on the
     # file. A real tree that fits a real file visits far fewer nodes than this.
     var budget = BT_MAX_NODES;
-    _bt_rwalk(fd, hdr, root, lo, hi, out, max, &cnt, 0, &budget);
-    # 1.16.2: a node the walk could not get a buffer for leaves the budget at
-    # BT_WALK_FAILED (see _bt_rwalk): -1, so the caller does not take a short
-    # list of refs for the whole answer. _idx_plan then scans instead.
+    _bt_rwalk(fd, hdr, root, lo, hi, out, max, &cnt, 0, &budget, 0);
     if (load64(&budget) == BT_WALK_FAILED) { return 0 - 1; }
     return cnt;
 }
 
-fn _bt_rwalk(fd, hdr, pg, lo, hi, out, max, cp, depth, bp): i64 {
-    if (depth >= BT_MAX_DEPTH) { return 0; }
-    # 1.14.0: consume from the shared node budget — see _bt_range.
+fn _bt_rwalk(fd, hdr, pg, lo, hi, out, max, cp, depth, bp, own): i64 {
     var left = load64(bp);
-    if (left <= 0) { return 0; }
+    if (left == BT_WALK_FAILED) { return 0; }
+    if (left <= 0 || depth >= BT_MAX_DEPTH) { store64(bp, BT_WALK_FAILED); return 0; }
     store64(bp, left - 1);
     var buf = pg_alloc();
-    if (buf == 0) {
-        store64(bp, BT_WALK_FAILED);      # 1.16.2: stops the walk, and says why
-        return 0;
-    }
-    if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) {
+    if (buf == 0) { store64(bp, BT_WALK_FAILED); return 0; }
+    if (_bt_load(fd, hdr, pg, buf, own) != PATRA_OK) {
         pg_free(buf);
+        store64(bp, BT_WALK_FAILED);
         return 0;
     }
+    if (depth == 0) { own = load32(buf + BT_OWNER); }
     var nk = load64(buf + BT_NKEYS);
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    var leaf = load64(buf + BT_LEAF);
-
-    if (leaf != 0) {
-        for (var i = 0; i < nk; i = i + 1) {
-            var c = load64(cp);
-            if (c < max) {
-                var k = load64(buf + BT_KEYS + i * 8);
-                if (k >= lo) {
-                    if (k <= hi) {
-                        store64(out + c * 8, load64(buf + BT_VALS + i * 8));
-                        store64(cp, c + 1);
-                    }
-                }
-            }
+    var i = _bt_lower(buf, nk, lo);
+    if (load64(buf + BT_LEAF) != 0) {
+        var c = load64(cp);
+        while (i < nk) {
+            if (c >= max) { i = nk; continue; }
+            if (load64(buf + BT_KEYS + i * 8) > hi) { i = nk; continue; }
+            store64(out + c * 8, load64(buf + BT_VALS + i * 8));
+            c = c + 1;
+            i = i + 1;
         }
+        store64(cp, c);
     } else {
-        # Find first relevant child
-        var first = 0;
-        for (var i = 0; i < nk; i = i + 1) {
-            if (load64(buf + BT_KEYS + i * 8) < lo) {
-                first = i + 1;
-            }
-        }
-        var stop = 0;
-        for (var i = first; i <= nk; i = i + 1) {
-            if (stop == 0) {
-                if (load64(cp) < max) {
-                    _bt_rwalk(fd, hdr, load64(buf + BT_VALS + i * 8),
-                      lo, hi, out, max, cp, depth + 1, bp);
-                    if (i < nk) {
-                        if (load64(buf + BT_KEYS + i * 8) > hi) {
-                            stop = 1;
-                        }
-                    }
-                }
-            }
+        # From the first child that can hold `lo` to the last whose separator
+        # does not pass `hi`.
+        while (i <= nk) {
+            if (load64(cp) >= max) { i = nk + 1; continue; }
+            _bt_rwalk(fd, hdr, load64(buf + BT_VALS + i * 8), lo, hi, out, max, cp, depth + 1, bp, own);
+            if (i < nk) { if (load64(buf + BT_KEYS + i * 8) > hi) { i = nk; } }
+            i = i + 1;
         }
     }
     pg_free(buf);
@@ -792,8 +634,14 @@ fn _bt_mut_buf_free(buf, spare, depth): i64 {
 #
 # Descent mirrors _bt_rwalk exactly, so reads and mutations agree on which
 # leaves can hold a key. Returns the number of entries changed.
-fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth): i64 {
-    if (depth >= BT_MAX_DEPTH) { return 0; }
+#
+# 1.17.1: a node that cannot be read, or is not one, is a failure (_bt_err), as
+# in _bt_range: it returned as if the entry were not there, and a DELETE left a
+# live entry naming a row that had gone. `bp` is the same node budget.
+fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth, bp, own): i64 {
+    var left = load64(bp);
+    if (left <= 0 || depth >= BT_MAX_DEPTH) { _bt_err_set(1); return 0; }
+    store64(bp, left - 1);
     var buf = pg_alloc();
     # 1.16.2: a refused buffer falls back to this depth's reserved page, so
     # DELETE / UPDATE never leave an index entry naming a row that moved or
@@ -808,26 +656,26 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth): i64 {
         }
     }
     if (buf == 0) { _bt_err_set(1); return 0; }
-    if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) {
+    if (_bt_load(fd, hdr, pg, buf, own) != PATRA_OK) {
         _bt_mut_buf_free(buf, spare, depth);
+        _bt_err_set(1);
         return 0;
     }
+    if (depth == 0) { own = load32(buf + BT_OWNER); }
     var nk = load64(buf + BT_NKEYS);
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    var leaf = load64(buf + BT_LEAF);
-
-    if (leaf != 0) {
+    var i = _bt_lower(buf, nk, key);
+    if (load64(buf + BT_LEAF) != 0) {
         var modified = 0;
-        for (var i = 0; i < nk; i = i + 1) {
-            if (load64(buf + BT_KEYS + i * 8) == key) {
-                if (load64(buf + BT_VALS + i * 8) == oldref) {
-                    store64(buf + BT_VALS + i * 8, newref);
-                    modified = 1;
-                    store64(cp, load64(cp) + 1);
-                }
+        while (i < nk) {
+            if (load64(buf + BT_KEYS + i * 8) != key) { i = nk; continue; }
+            if (load64(buf + BT_VALS + i * 8) == oldref) {
+                store64(buf + BT_VALS + i * 8, newref);
+                modified = modified + 1;
             }
+            i = i + 1;
         }
         if (modified != 0) {
+            store64(cp, load64(cp) + modified);
             # 1.17.0: checked — a repoint or tombstone that did not reach the
             # file left an entry naming a row that moved or went away.
             if (page_write(fd, pg, buf) != PATRA_OK) { _bt_err_set(1); }
@@ -835,21 +683,11 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth): i64 {
     } else {
         # First child that can hold `key`, then onward while the separators
         # still allow it — the same rule _bt_rwalk uses with lo == hi == key.
-        var first = 0;
-        for (var i = 0; i < nk; i = i + 1) {
-            if (load64(buf + BT_KEYS + i * 8) < key) {
-                first = i + 1;
-            }
-        }
-        var stop = 0;
-        for (var i = first; i <= nk; i = i + 1) {
-            if (stop == 0) {
-                _bt_mut_walk(fd, hdr, load64(buf + BT_VALS + i * 8),
-                  key, oldref, newref, cp, depth + 1);
-                if (i < nk) {
-                    if (load64(buf + BT_KEYS + i * 8) > key) { stop = 1; }
-                }
-            }
+        while (i <= nk) {
+            _bt_mut_walk(fd, hdr, load64(buf + BT_VALS + i * 8),
+              key, oldref, newref, cp, depth + 1, bp, own);
+            if (i < nk) { if (load64(buf + BT_KEYS + i * 8) > key) { i = nk; } }
+            i = i + 1;
         }
     }
     _bt_mut_buf_free(buf, spare, depth);
@@ -861,7 +699,8 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth): i64 {
 fn btree_remove_ref(fd, hdr, root, key, ref): i64 {
     var n = 0;
     _bt_err_set(0);
-    _bt_mut_walk(fd, hdr, root, key, ref, 0 - 1, &n, 0);
+    var budget = BT_MAX_NODES;
+    _bt_mut_walk(fd, hdr, root, key, ref, 0 - 1, &n, 0, &budget, 0);
     return n;
 }
 
@@ -879,62 +718,56 @@ fn btree_remove_ref(fd, hdr, root, key, ref): i64 {
 fn btree_update_ref(fd, hdr, root, key, oldref, newref): i64 {
     var n = 0;
     _bt_err_set(0);
-    _bt_mut_walk(fd, hdr, root, key, oldref, newref, &n, 0);
+    var budget = BT_MAX_NODES;
+    _bt_mut_walk(fd, hdr, root, key, oldref, newref, &n, 0, &budget, 0);
     return n;
 }
 
-# ── Whole-tree free (depth-first page reclaim) ─────────────
+# ── Whole-tree free ─────────────
 
-# Free every page in the B-tree rooted at `root` via depth-first recursion:
-# leaves get freed directly; internal nodes recurse into children before
-# freeing themselves. Prior to 1.5.0 only the root was freed, leaving all
-# internal and leaf pages unreachable on DROP TABLE / ALTER ADD / ALTER DROP.
+# Free every page in the B-tree rooted at `root`. Prior to 1.5.0 only the root
+# was freed, leaving all internal and leaf pages unreachable on DROP TABLE /
+# ALTER ADD / ALTER DROP.
+#
+# 1.17.1: a node is freed BEFORE its children, which are read from the buffer
+# that still holds it. Freed, it is no longer a B-tree page, so a tree that
+# names one page twice — damaged, or crafted — frees it once and the walk always
+# ends; depth-first it went round a cycle 64^10 times inside the statement's
+# lock, and put the page on the free list at every return, where it was then
+# handed out twice. A page that is not a B-tree node is left alone (_bt_load),
+# and a subtree that cannot be read leaks.
 fn btree_free_all(fd, hdr, root): i64 {
-    return _bt_free_walk(fd, hdr, root, 0);
+    return _bt_free_walk(fd, hdr, root, 0, 0);
 }
 
-fn _bt_free_walk(fd, hdr, root, depth): i64 {
+fn _bt_free_walk(fd, hdr, root, depth, own): i64 {
     if (root == 0) { return 0; }
     if (depth >= BT_MAX_DEPTH) { return 0; }
     var buf = pg_alloc();
     if (buf == 0) { return 0; }        # 1.16.2: checked (the subtree leaks)
-    if (page_read_checked(fd, hdr, root, buf) != PATRA_OK) {
-        pg_free(buf);
-        return 0;
+    var kids = 0 - 1;
+    if (_bt_load(fd, hdr, root, buf, own) == PATRA_OK) {
+        if (depth == 0) { own = load32(buf + BT_OWNER); }
+        if (page_free(fd, hdr, root) == PATRA_OK) {
+            if (load64(buf + BT_LEAF) == 0) { kids = load64(buf + BT_NKEYS); }
+        }
     }
-    var leaf = load64(buf + BT_LEAF);
-    if (leaf != 0) {
-        pg_free(buf);
-        page_free(fd, hdr, root);
-        return 0;
-    }
-    var nk = load64(buf + BT_NKEYS);
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    for (var i = 0; i <= nk; i = i + 1) {
-        _bt_free_walk(fd, hdr, load64(buf + BT_VALS + i * 8), depth + 1);
+    for (var i = 0; i <= kids; i = i + 1) {
+        _bt_free_walk(fd, hdr, load64(buf + BT_VALS + i * 8), depth + 1, own);
     }
     pg_free(buf);
-    page_free(fd, hdr, root);
     return 0;
 }
 
 # ── Compaction: reclaim lazy-deleted entries ──────────────
 
-# Compact a single leaf in place: keep only entries with valid refs (val != -1).
-# Shifts survivors forward, updates BT_NKEYS. Returns reclaimed count.
-# Structural rebalancing (empty-leaf removal) is intentionally out of scope — roadmap.md
-# future inserts into the leaf's key range will refill the slots. Tracked in
-# docs/development/roadmap.md § Open backlog, "B-tree structural rebalancing".
-fn _bt_leaf_compact(fd, pg): i64 {
-    var buf = pg_alloc();
-    if (buf == 0) { return 0; }        # 1.16.2: checked (nothing compacted)
-    page_read(fd, pg, buf);
+# Drop every tombstone (val == -1) from the leaf `pg`, its page in `buf`, and
+# write it back if any went. Returns how many. Structural rebalancing
+# (empty-leaf removal) is intentionally out of scope: future inserts into the
+# leaf's key range refill the slots (docs/development/roadmap.md, "B-tree
+# structural rebalancing").
+fn _bt_leaf_compact(fd, pg, buf): i64 {
     var nk = load64(buf + BT_NKEYS);
-    # CLAMP: BT_NKEYS is read off a disk page, so a torn write or a hostile
-    # file controls it. Every *reader* clamped; the mutation paths did not,
-    # and used it as a loop bound while filling fixed-size buffers.
-    # (audit 2026-08-18 S1-5)
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
     var kept = 0;
     for (var i = 0; i < nk; i = i + 1) {
         var v = load64(buf + BT_VALS + i * 8);
@@ -946,42 +779,39 @@ fn _bt_leaf_compact(fd, pg): i64 {
             kept = kept + 1;
         }
     }
-    var reclaimed = nk - kept;
-    if (reclaimed > 0) {
-        store64(buf + BT_NKEYS, kept);
-        # 1.17.0: checked. VACUUM learns of a failure through page_write's
-        # per-statement record (page.cyr _pt_wfail_*), not _bt_err.
-        if (page_write(fd, pg, buf) != PATRA_OK) {
-            _bt_err_set(1);
-            reclaimed = 0;
-        }
-    }
-    pg_free(buf);
-    return reclaimed;
+    if (kept == nk) { return 0; }
+    store64(buf + BT_NKEYS, kept);
+    # 1.17.0: checked. VACUUM learns of a failure through page_write's
+    # per-statement record (page.cyr _pt_wfail_*), not _bt_err.
+    if (page_write(fd, pg, buf) != PATRA_OK) { _bt_err_set(1); return 0; }
+    return nk - kept;
 }
 
-# Depth-first walk: recurse into internal children, compact every leaf.
-# Returns total reclaimed across all leaves.
-fn _bt_compact_walk(fd, hdr, pg, depth): i64 {
-    if (depth >= BT_MAX_DEPTH) { return 0; }
+# Depth-first walk: recurse into internal children, compact every leaf. Returns
+# total reclaimed across all leaves. 1.17.1: the leaf is compacted in the buffer
+# it was read into — it was read a second time, unchecked, so a failed read
+# wrote a recycled buffer's contents over it — and a node that cannot be read is
+# a failure (_bt_err), which VACUUM reports.
+fn _bt_compact_walk(fd, hdr, pg, depth, bp, own): i64 {
+    var left = load64(bp);
+    if (left <= 0 || depth >= BT_MAX_DEPTH) { _bt_err_set(1); return 0; }
+    store64(bp, left - 1);
     var buf = pg_alloc();
-    if (buf == 0) { return 0; }        # 1.16.2: checked (nothing compacted)
-    if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) {
+    if (buf == 0) { _bt_err_set(1); return 0; }
+    if (_bt_load(fd, hdr, pg, buf, own) != PATRA_OK) {
         pg_free(buf);
+        _bt_err_set(1);
         return 0;
     }
-    var leaf = load64(buf + BT_LEAF);
-    if (leaf != 0) {
-        pg_free(buf);
-        return _bt_leaf_compact(fd, pg);
-    }
-    var nk = load64(buf + BT_NKEYS);
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
+    if (depth == 0) { own = load32(buf + BT_OWNER); }
     var total = 0;
-    for (var i = 0; i <= nk; i = i + 1) {
-        total = total + _bt_compact_walk(fd, hdr,
-          load64(buf + BT_VALS + i * 8),
-          depth + 1);
+    if (load64(buf + BT_LEAF) != 0) {
+        total = _bt_leaf_compact(fd, pg, buf);
+    } else {
+        var nk = load64(buf + BT_NKEYS);
+        for (var i = 0; i <= nk; i = i + 1) {
+            total = total + _bt_compact_walk(fd, hdr, load64(buf + BT_VALS + i * 8), depth + 1, bp, own);
+        }
     }
     pg_free(buf);
     return total;
@@ -991,5 +821,6 @@ fn _bt_compact_walk(fd, hdr, pg, depth): i64 {
 # concurrently with nothing (caller holds write lock). Returns count reclaimed.
 fn btree_compact(fd, hdr, root): i64 {
     _bt_err_set(0);
-    return _bt_compact_walk(fd, hdr, root, 0);
+    var budget = BT_MAX_NODES;
+    return _bt_compact_walk(fd, hdr, root, 0, &budget, 0);
 }

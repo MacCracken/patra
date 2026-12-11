@@ -1,4 +1,4 @@
-# blob.cyr — variable-length binary column storage
+# bytes.cyr — variable-length binary column storage
 #
 # A BLOB value is written as a chain of PAGE_BYTES pages:
 #   [BY_TYPE=PAGE_BYTES : 8][BY_LEN : 8][BY_NEXT : 8][BY_DATA : 4072]
@@ -25,7 +25,6 @@ fn _bytes_write_chain(fd, hdr, ptr, len): i64 {
 
     # Emit the tail page first; walk backward to the head
     for (var i = npages - 1; i >= 0; i = i - 1) {
-        memset(buf, 0, PAGE_SIZE);
         store64(buf + BY_TYPE, PAGE_BYTES);
 
         var off = i * BY_DATA_MAX;
@@ -35,7 +34,10 @@ fn _bytes_write_chain(fd, hdr, ptr, len): i64 {
 
         store64(buf + BY_LEN, chunk);
         store64(buf + BY_NEXT, next_pg);
-        memcpy(buf + BY_DATA, ptr + off, chunk);
+        _pt_copy(buf + BY_DATA, ptr + off, chunk);
+        # Only the tail page has room past its payload: clear that, not the page
+        # (the buffer is recycled, and its old bytes must not reach the file).
+        _pt_zero(buf + BY_DATA + chunk, BY_DATA_MAX - chunk);
 
         # 1.14.0: page_alloc returns 0 on failure, and page 0 is the HEADER —
         # unchecked, a full or unwritable file wrote chain payload over it and
@@ -109,9 +111,12 @@ fn _bytes_read_chain(fd, hdr, first_page, len, out): i64 {
     while (cur != 0) {
         hops = hops + 1;
         if (hops > maxhops) { pg_free(buf); return PATRA_ERR_PAGE; }
-        if (page_read_checked(fd, hdr, cur, buf) != PATRA_OK) {
+        # 1.17.1: a page that could not be read fails the query (PATRA_ERR_IO,
+        # _rs_materialize), where a chain that is malformed fails the one cell.
+        var rr = page_read_checked(fd, hdr, cur, buf);
+        if (rr != PATRA_OK) {
             pg_free(buf);
-            return PATRA_ERR_PAGE;
+            return rr;
         }
         if (load64(buf + BY_TYPE) != PAGE_BYTES) {
             pg_free(buf);
@@ -127,7 +132,7 @@ fn _bytes_read_chain(fd, hdr, first_page, len, out): i64 {
         # an earlier page as PATRA_OK, that page's bytes in place of the tail's.
         # Every page adds at least one byte, so this also ends any cycle.
         if (chunk > len - copied) { pg_free(buf); return PATRA_ERR_PAGE; }
-        memcpy(out + copied, buf + BY_DATA, chunk);
+        _pt_copy(out + copied, buf + BY_DATA, chunk);
         copied = copied + chunk;
         if (copied >= len) { cur = 0; }
         else { cur = load64(buf + BY_NEXT); }

@@ -1,23 +1,5 @@
 # table.cyr — table metadata, create, insert, scan, update, delete
 
-# The (page, slot) ref of the row tbl_insert stored last, read by its caller to
-# index the row. Per thread since 1.16.2 (it was a process global): statements
-# inside a transaction do not take the statement mutex, so two threads each in
-# a transaction on its own database overwrote each other's between the insert
-# and the index entry (btree.cyr BtSplitCtx). Slot claimed by _patra_tls_ensure.  #skip-lint
-var TLS_LASTREF = 0 - 1;
-
-fn _tbl_last_ref_get(): i64 {
-    if (TLS_LASTREF < 0) { _patra_tls_ensure(); }
-    return thread_local_get(TLS_LASTREF);
-}
-
-fn _tbl_last_ref_set(v): i64 {
-    if (TLS_LASTREF < 0) { _patra_tls_ensure(); }
-    thread_local_set(TLS_LASTREF, v);
-    return 0;
-}
-
 # The table-insert tail-page cache lives in the db handle (DB_LP_IDX /
 # DB_LP_PAGE / DB_LP_GEN, lib.cyr). tbl_insert takes a pointer `lpc` to those
 # three contiguous i64 words: [0]=cached table idx (-1 = empty), [1]=cached
@@ -28,9 +10,11 @@ fn _tbl_last_ref_set(v): i64 {
 
 # Rows matched by the most recent tbl_update / tbl_delete. lib.cyr lifts this
 # into the db handle's DB_ROWS_AFFECTED after a successful exec (the DB struct
-# lives in lib.cyr, which is included last — the same handshake as
-# _tbl_last_ref_get). v1.11.3, yeo-cy-test changes()-style readback. Per thread
-# since 1.16.2, for the same reason.  #skip-lint
+# lives in lib.cyr, which is included last). v1.11.3, yeo-cy-test
+# changes()-style readback. Per thread since 1.16.2 (it was a process global):
+# statements inside a transaction do not take the statement mutex, so two
+# threads each in a transaction on its own database overwrote each other's.
+# Slot claimed by _patra_tls_ensure.  #skip-lint
 var TLS_AFFECTED = 0 - 1;
 
 fn _tbl_rows_affected_get(): i64 {
@@ -78,54 +62,41 @@ fn _ix_root_at(schema, k): i64 {
 
 # The column slot k indexes, or -1 when the slot is not a usable index here:
 # none, a column outside the table, no tree (a named index an ALTER could not
-# rebuild), or — named slots, which are read off disk like everything else —
-# a column of a type no index holds.
+# rebuild), or — the slots are read off disk like everything else — a column of
+# a type no index holds.
 fn _ix_col(schema, ncols, k): i64 {
     var c = load64(_ix_col_at(schema, k));
     if (c < 0) { return 0 - 1; }
     if (c >= ncols) { return 0 - 1; }
     if (load64(_ix_root_at(schema, k)) == 0) { return 0 - 1; }
-    if (k > 0) {
-        var ct = load64(schema + SCH_START + c * SCH_ENTRY_SZ + SCH_CTYPE);
-        if (_col_is_chain(ct)) { return 0 - 1; }
-    }
+    if (_col_is_chain(load64(schema + SCH_START + c * SCH_ENTRY_SZ + SCH_CTYPE))) { return 0 - 1; }
     return c;
 }
 
-# Insert the row at `ref` into every named index. Stores 1 at `dirtyp` when a
-# root moved (the caller writes the schema page). A refusal takes back the
-# entries this call made, the refused slot's included, and returns
-# PATRA_ERR_IO; the primary is the caller's.
-fn _ix_named_insert(fd, hdr, schema, ncols, row, ref, dirtyp): i64 {
+# Insert the row at `ref` into every index of the table, the primary first. A
+# refusal takes back the entries this call made, the refused slot's included,
+# and returns PATRA_ERR_IO. (1.17.1: the primary too. INSERT and
+# patra_insert_row each carried a copy of its half.)
+fn _ix_insert(fd, hdr, schema, ncols, row, ref): i64 {
     var n = _ix_slots(schema);
-    var k = 1;
-    var failed = 0;
-    while (k < n) {
-        if (failed == 0) {
-            var c = _ix_col(schema, ncols, k);
-            if (c >= 0) {
-                var ra = _ix_root_at(schema, k);
-                var root = load64(ra);
-                var nr = btree_insert(fd, hdr, root, _idx_key_from_row(schema, ncols, c, row), ref);
-                if (nr != root) {
-                    store64(ra, nr);
-                    store64(dirtyp, 1);
-                }
-                if (_bt_err_get() != 0) { failed = k; }
+    for (var k = 0; k < n; k = k + 1) {
+        var c = _ix_col(schema, ncols, k);
+        if (c >= 0) {
+            btree_insert(fd, hdr, load64(_ix_root_at(schema, k)), _idx_key_from_row(schema, ncols, c, row), ref);
+            if (_bt_err_get() != 0) {
+                _ix_remove_upto(fd, hdr, schema, ncols, row, ref, k + 1);
+                return PATRA_ERR_IO;
             }
         }
-        k = k + 1;
     }
-    if (failed == 0) { return PATRA_OK; }
-    _ix_named_remove_upto(fd, hdr, schema, ncols, row, ref, failed + 1);
-    return PATRA_ERR_IO;
+    return PATRA_OK;
 }
 
-# Tombstone the row at `ref` in named slots 1..upto-1 (lazy delete; cannot be
-# refused for memory, see _bt_spare). 1 when an entry could not be written.
-fn _ix_named_remove_upto(fd, hdr, schema, ncols, row, ref, upto): i64 {
+# Tombstone the row at `ref` in slots 0..upto-1 (lazy delete; cannot be refused
+# for memory, see _bt_spare). 1 when an entry could not be written.
+fn _ix_remove_upto(fd, hdr, schema, ncols, row, ref, upto): i64 {
     var bad = 0;
-    for (var k = 1; k < upto; k = k + 1) {
+    for (var k = 0; k < upto; k = k + 1) {
         var c = _ix_col(schema, ncols, k);
         if (c >= 0) {
             btree_remove_ref(fd, hdr, load64(_ix_root_at(schema, k)),
@@ -136,16 +107,16 @@ fn _ix_named_remove_upto(fd, hdr, schema, ncols, row, ref, upto): i64 {
     return bad;
 }
 
-fn _ix_named_remove(fd, hdr, schema, ncols, row, ref): i64 {
-    return _ix_named_remove_upto(fd, hdr, schema, ncols, row, ref, _ix_slots(schema));
+fn _ix_remove(fd, hdr, schema, ncols, row, ref): i64 {
+    return _ix_remove_upto(fd, hdr, schema, ncols, row, ref, _ix_slots(schema));
 }
 
-# Repoint every named index's entry for `row` from `oldref` to `newref` (a row
-# DELETE's compaction moved). 1 when an entry could not be written.
-fn _ix_named_repoint(fd, hdr, schema, ncols, row, oldref, newref): i64 {
+# Repoint every index's entry for `row` from `oldref` to `newref` (a row that
+# moved). 1 when an entry could not be written.
+fn _ix_repoint(fd, hdr, schema, ncols, row, oldref, newref): i64 {
     var bad = 0;
     var n = _ix_slots(schema);
-    for (var k = 1; k < n; k = k + 1) {
+    for (var k = 0; k < n; k = k + 1) {
         var c = _ix_col(schema, ncols, k);
         if (c >= 0) {
             btree_update_ref(fd, hdr, load64(_ix_root_at(schema, k)),
@@ -156,59 +127,222 @@ fn _ix_named_repoint(fd, hdr, schema, ncols, row, oldref, newref): i64 {
     return bad;
 }
 
-# Free every named index's tree (DROP TABLE, and ALTER before its rebuild),
-# leaving the entries with root 0.
-fn _ix_named_free_all(fd, hdr, schema): i64 {
+# Free every index's tree: DROP TABLE, and ALTER once the table has new ones.
+# `schema` is a page buffer the caller is done with, or about to write without
+# them: the roots in it become 0.
+fn _ix_free_all(fd, hdr, schema): i64 {
     var n = _ix_slots(schema);
-    for (var k = 1; k < n; k = k + 1) {
+    for (var k = 0; k < n; k = k + 1) {
         var ra = _ix_root_at(schema, k);
-        if (load64(ra) != 0) { btree_free_all(fd, hdr, load64(ra)); }
+        if (load64(_ix_col_at(schema, k)) >= 0) {
+            if (load64(ra) != 0) { btree_free_all(fd, hdr, load64(ra)); }
+        }
         store64(ra, 0);
     }
     return 0;
 }
 
-# Build a tree over every row of table `entry` for column `col` (INT raw, STR
-# hashed). Returns its root, or 0 when the build was refused — the partial tree
-# is given back — with the reason at `errp`: PATRA_ERR_FULL when the tree's
-# first page could not be had, PATRA_ERR_IO when a row could not be added (the
-# two answers CREATE INDEX gave before the build was shared). Shared by CREATE
-# INDEX (both forms) and ALTER's rebuild of the named indexes.
-fn _ix_build(fd, hdr, entry, schema, ncols, col, errp): i64 {
+# Build a tree over every row of the data-page chain at `root`, which belongs to
+# the table of schema page `spg` and holds `nrows` rows, for column `col` (INT
+# raw, STR hashed). Returns its root, or 0 when the build was refused — the
+# partial tree is given back — with the reason at `errp`: PATRA_ERR_FULL when
+# the tree's first page could not be had, PATRA_ERR_IO when a row could not be
+# read or added. Shared by CREATE INDEX (both forms) and ALTER.
+fn _ix_build(fd, hdr, root, spg, nrows, schema, ncols, col, errp): i64 {
     store64(errp, PATRA_ERR_FULL);
     var bt = btree_create(fd, hdr);
     if (bt == 0) { return 0; }
     store64(errp, PATRA_ERR_IO);
     var rsz = row_compute_size(schema, ncols);
-    var cur = load64(entry + TBL_ROOT);
     var pbuf = pg_alloc();
     var berr = 0;
-    if (pbuf == 0) { berr = 1; cur = 0; }
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    while (cur != 0) {
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, pbuf);
-        var nrows = _dp_nrows_clamped(pbuf, rsz);
-        for (var i = 0; i < nrows; i = i + 1) {
-            if (berr == 0) {
-                var key = _idx_key_from_row(schema, ncols, col, pbuf + DP_DATA + i * rsz);
-                bt = btree_insert(fd, hdr, bt, key, _bt_mkref(cur, i));
-                if (_bt_err_get() != 0) { berr = 1; }
+    if (pbuf == 0) { berr = 1; }
+    else {
+        var w[96];                   # DW_SZ
+        _dp_walk(&w, root, spg, nrows, rsz);
+        var cur = _dp_step(fd, hdr, &w, pbuf);
+        while (cur != 0) {
+            var nr = _dp_nrows_clamped(pbuf, rsz);
+            for (var i = 0; i < nr; i = i + 1) {
+                if (berr == 0) {
+                    var key = _idx_key_from_row(schema, ncols, col, pbuf + DP_DATA + i * rsz);
+                    btree_insert(fd, hdr, bt, key, _bt_mkref(cur, i));
+                    if (_bt_err_get() != 0) { berr = 1; }
+                }
             }
+            if (berr != 0) { cur = 0; }
+            else { cur = _dp_step(fd, hdr, &w, pbuf); }
         }
-        cur = load64(pbuf + DP_NEXT);
-        if (berr != 0) { cur = 0; }
+        # 1.17.1: a page that could not be read is a build that failed. It was
+        # read unchecked, and an index missing that page's rows was recorded.
+        if (load64(&w + DW_ERR) != 0) { berr = 1; }
+        pg_free(pbuf);
     }
-    if (pbuf != 0) { pg_free(pbuf); }
     if (berr != 0) {
         btree_free_all(fd, hdr, bt);
         return 0;
     }
     store64(errp, PATRA_OK);
     return bt;
+}
+
+# ── The order of a statement's writes (1.17.1) ────────────────────
+#
+# Autocommit has no undo: a process killed between two page writes leaves the
+# ones it made. UPDATE and DELETE find their rows through an index, so one that
+# such a statement left behind must still lead to every row — it may say too
+# much, never too little. Hence, for each data page:
+#
+#   INSERT   the index entries, then the row;
+#   UPDATE   the new entries, then the page, then the old entries out;
+#   DELETE   the page without the rows, then their entries out and the moved
+#            rows' entries over.
+#
+# An entry that names the wrong slot, or a row that is not there, is harmless: a
+# writer tests every row of the page it names, and a reader that meets an entry
+# at odds with its row scans instead (lib.cyr _plan_stale). A page leaves the
+# chain empty, with no entry naming it. The other order was right while every
+# write walked the whole table: after a DELETE killed in the middle, running it
+# again did find the row. architecture note 006.
+
+# ── A table's data pages (1.17.1) ────────────────────
+#
+# Every statement that reads a table goes through its chain of data pages, or,
+# for an UPDATE or DELETE an index narrows, a list of some of them. Nine loops
+# did it by hand; each read the pages unchecked, so a page that could not be
+# read left the previous page's bytes in the buffer — a SELECT returned those
+# rows again, an UPDATE wrote them over the page it could not read, and DROP
+# followed a DP_NEXT out of them, into another table — and every statement
+# answered as if nothing had happened (roadmap, 1.17.0 review). They all use
+# this walk now, which reports what it meets (DW_ERR).
+#
+# Where a chain ends. DP_NEXT is 0 at the last page. It can also name a page the
+# table never got: an autocommit statement's power loss can put a page's new
+# link on disk and not the header that counted the page it names. That page is
+# past the page count, or has since gone to somebody else, and the rows behind
+# the link were never acknowledged. So a link to a page that is not this table's
+# ends the chain when the walk has already seen every row the header counts
+# (TBL_NROWS), and is an error, PATRA_ERR_PAGE, when it has not: then rows are
+# missing. tbl_insert clears such a link before it writes the page. A chain that
+# comes back on itself is always an error; it used to repeat its rows until the
+# page count was used up.
+enum DpWalk {
+    DW_NEXT = 0;        # the page the next step reads, 0 = none
+    DW_HOPS = 8;
+    DW_ERR = 16;        # PATRA_OK, or why the walk stopped early
+    DW_OWNER = 24;      # the table's schema page
+    DW_SEEN = 32;       # rows on the pages visited
+    DW_WANT = 40;       # TBL_NROWS when the walk began
+    DW_PCAP = 48;       # rows a page can hold
+    DW_CUT = 56;        # 1 = the chain ended at a link to a page not this table's
+    DW_LIST = 64;       # page numbers to visit instead of the chain, 0 = chain
+    DW_N = 72;
+    DW_I = 80;
+    DW_STRICT = 88;     # 1 = only a page that says it is this table's (_dp_owned 1)
+    DW_SZ = 96;
+}
+
+# Start a walk over the chain at `root`. `w` is DW_SZ bytes.
+fn _dp_walk(w, root, owner, nrows, row_sz): i64 {
+    _pt_zero(w, DW_SZ);
+    store64(w + DW_NEXT, root);
+    store64(w + DW_OWNER, owner);
+    store64(w + DW_WANT, nrows);
+    store64(w + DW_PCAP, _dp_pcap(row_sz));
+    return 0;
+}
+
+# Start a walk over all of table `entry`'s pages.
+fn _dp_walk_tbl(w, entry, row_sz): i64 {
+    return _dp_walk(w, load64(entry + TBL_ROOT), load64(entry + TBL_SCHEMA), load64(entry + TBL_NROWS), row_sz);
+}
+
+# Record `owner` on the data page in `buf`, which is about to be written.
+fn _dp_stamp(buf, owner): i64 {
+    store32(buf + DP_TYPE, PAGE_DATA);
+    store32(buf + DP_OWNER, owner & 0x7FFFFFFF);
+    return 0;
+}
+
+# Is the page in `buf` a data page of the table whose schema page is `owner`?
+# 1 yes, 0 no, 2 it may be: a page from before 1.17.1 records no owner.
+#
+# A page of zeros is one the file was extended by and never written (a power
+# loss): an empty data page, and an older patra may have put rows on it without
+# giving it its type. A free-list node has type 0, too, and its link where a
+# data page has its row count — but nothing after it.
+fn _dp_owned(buf, owner): i64 {
+    var ty = load32(buf + DP_TYPE);
+    if (ty == PAGE_DATA) {
+        var ow = load32(buf + DP_OWNER);
+        if (ow == 0) { return 2; }
+        if (ow == (owner & 0x7FFFFFFF)) { return 1; }
+        return 0;
+    }
+    if (ty != PAGE_FREE) { return 0; }
+    if (load64(buf + FP_NEXT) == 0) { return 2; }
+    for (var i = DP_NEXT; i < DP_DATA + 64; i = i + 8) {
+        if (load64(buf + i) != 0) { return 2; }
+    }
+    return 0;
+}
+
+# Read the next data page into `buf`: its number, or 0 when there is none. Then
+# `buf` still holds the last page, unless DW_CUT or DW_ERR is set.
+fn _dp_step(fd, hdr, w, buf): i64 {
+    if (load64(w + DW_LIST) != 0) { return _dp_step_list(fd, hdr, w, buf); }
+    var pg = load64(w + DW_NEXT);
+    if (pg == 0) { return 0; }
+    store64(w + DW_NEXT, 0);
+    # A chain visits each page once, so HDR_PGCOUNT bounds it. A crafted count
+    # of 2^60 bounds nothing: a long walk asks the file itself now and then.
+    var hops = load64(w + DW_HOPS) + 1;
+    store64(w + DW_HOPS, hops);
+    var most = load64(hdr + HDR_PGCOUNT);
+    if ((hops & 65535) == 0) { most = xlseek(fd, 0, 2) / PAGE_SIZE; }
+    if (hops > most) { store64(w + DW_ERR, PATRA_ERR_PAGE); return 0; }
+    var r = page_read_checked(fd, hdr, pg, buf);
+    if (r == PATRA_OK) {
+        var own = _dp_owned(buf, load64(w + DW_OWNER));
+        if (own == 0) { r = PATRA_ERR_PAGE; }
+        if (own == 2) { if (load64(w + DW_STRICT) != 0) { r = PATRA_ERR_PAGE; } }
+    }
+    if (r != PATRA_OK) {
+        store64(w + DW_CUT, 1);
+        # Not this table's page: the end, if every counted row has been seen —
+        # and never the first page, which the directory names.
+        if (r == PATRA_ERR_IO || hops == 1 || load64(w + DW_SEEN) < load64(w + DW_WANT)) {
+            store64(w + DW_ERR, r);
+        }
+        return 0;
+    }
+    store64(w + DW_SEEN, load64(w + DW_SEEN) + _dp_nrows_cap(buf, load64(w + DW_PCAP)));
+    store64(w + DW_NEXT, load64(buf + DP_NEXT));
+    return pg;
+}
+
+# Visit the `n` pages at `list` instead of the chain (lib.cyr _dml_plan, which
+# checked that each is this table's). Entries set to 0 are passed over.
+fn _dp_walk_list(w, list, n): i64 {
+    store64(w + DW_LIST, list);
+    store64(w + DW_N, n);
+    return 0;
+}
+
+fn _dp_step_list(fd, hdr, w, buf): i64 {
+    var i = load64(w + DW_I);
+    var n = load64(w + DW_N);
+    var pg = 0;
+    while (pg == 0 && i < n) {
+        pg = load64(load64(w + DW_LIST) + i * 8);
+        i = i + 1;
+    }
+    store64(w + DW_I, i);
+    if (pg == 0) { return 0; }
+    var r = page_read_checked(fd, hdr, pg, buf);
+    if (r == PATRA_OK) { if (_dp_owned(buf, load64(w + DW_OWNER)) != 1) { r = PATRA_ERR_PAGE; } }
+    if (r != PATRA_OK) { store64(w + DW_ERR, r); return 0; }
+    return pg;
 }
 
 fn _tbl_entry(hdr, idx): i64 {
@@ -356,7 +490,7 @@ fn tbl_create(fd, hdr, name, nlen, col_names, col_types, ncols, autoinc): i64 {
         return PATRA_ERR_FULL;
     }
 
-    memset(sbuf, 0, PAGE_SIZE);
+    _pt_zero(sbuf, PAGE_SIZE);
     store64(sbuf + SCH_NCOLS, ncols);
 
     for (var i = 0; i < ncols; i = i + 1) {
@@ -387,6 +521,7 @@ fn tbl_create(fd, hdr, name, nlen, col_names, col_types, ncols, autoinc): i64 {
     pg_free(sbuf);
     if (cw == PATRA_OK) {
         page_init_data(dbuf);
+        _dp_stamp(dbuf, spg);
         cw = page_write(fd, dpg, dbuf);
     }
     pg_free(dbuf);
@@ -413,92 +548,73 @@ fn tbl_create(fd, hdr, name, nlen, col_names, col_types, ncols, autoinc): i64 {
     return PATRA_OK;
 }
 
-# Drop table: free data pages, schema page, compact directory.
-# Caller (lib.cyr _exec_drop) invalidates the per-handle tail-page cache.
-fn tbl_drop(fd, hdr, idx): i64 {
-    var entry = _tbl_entry(hdr, idx);
-    var spg = load64(entry + TBL_SCHEMA);
-
-    # 1.16.2: the three page buffers first, checked (a refusal was a read or a
-    # load through 0), before anything is freed.
-    var schema = pg_alloc();
-    var buf = pg_alloc();
-    var sbuf = pg_alloc();
-    if (schema == 0) { pg_free(buf); pg_free(sbuf); return PATRA_ERR_IO; }
-    if (buf == 0) { pg_free(schema); pg_free(sbuf); return PATRA_ERR_IO; }
-    if (sbuf == 0) { pg_free(schema); pg_free(buf); return PATRA_ERR_IO; }
-
-    # Read schema to learn the row layout (for BLOB cleanup)
-    page_read(fd, spg, schema);
-    var ncols = _sch_ncols_clamped(schema);
-    var has_blob = _tbl_has_bytes(schema, ncols);
-    var row_sz = row_compute_size(schema, ncols);
-
-    # Free BLOB chains referenced by every row, then free the data pages.
-    # If there are no BLOB columns the row walk is skipped entirely.
-    # 1.14.0: bound the chain walk. DP_NEXT is read straight off a data page,
-    # so a crafted or torn file can make the chain cyclic — and every one of
-    # these walks runs INSIDE the statement's flock window, so a cycle hung the
-    # database for every other process until the hang was killed. A legitimate
-    # chain visits each page at most once, so the file's page count is a
-    # correct and generous bound.
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    var cur = load64(entry + TBL_ROOT);
-    while (cur != 0) {
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        if (has_blob != 0) {
-            var nr = _dp_nrows_clamped(buf, row_sz);
-            for (var ri = 0; ri < nr; ri = ri + 1) {
-                _tbl_free_row_bytes(fd, hdr, buf + DP_DATA + ri * row_sz, schema, ncols);
-            }
-        }
-        var next = load64(buf + DP_NEXT);
-        page_free(fd, hdr, cur);
-        cur = next;
-    }
-    pg_free(schema);
-
-    # Free B-tree pages (walk from schema index root)
-    page_read(fd, spg, sbuf);
-    var ic = load64(sbuf + SCH_IDX_COL);
-    if (ic >= 0) {
-        var ir = load64(sbuf + SCH_IDX_ROOT);
-        if (ir != 0) {
-            btree_free_all(fd, hdr, ir);
-        }
-    }
-    # 1.17.0: and every named index's tree.
-    _ix_named_free_all(fd, hdr, sbuf);
-    pg_free(sbuf);
-
-    # Free schema page
-    page_free(fd, hdr, spg);
-
-    # Compact table directory: shift entries after idx left by one
+# Take table `idx` out of the directory, in the header buffer: the entries after
+# it move down one. Caller (lib.cyr _exec_drop) invalidates the per-handle
+# tail-page cache.
+fn _tbl_forget(hdr, idx): i64 {
     var count = load64(hdr + HDR_TBLCOUNT);
-    var i = idx;
-    while (i < count - 1) {
-        var dst = _tbl_entry(hdr, i);
-        var src = _tbl_entry(hdr, i + 1);
-        memcpy(dst, src, TBL_ENTRY_SZ);
-        i = i + 1;
+    for (var i = idx; i < count - 1; i = i + 1) {
+        _pt_copy(_tbl_entry(hdr, i), _tbl_entry(hdr, i + 1), TBL_ENTRY_SZ);
     }
     store64(hdr + HDR_TBLCOUNT, count - 1);
-
-    pg_free(buf);
-    return PATRA_OK;
+    return 0;
 }
 
-# Insert a row into table. `lpc` -> the handle's 3-word tail-page cache
-# (idx, page, gen); see the note at the top of this file.
-fn tbl_insert(fd, hdr, idx, row_data, row_sz, lpc): i64 {
+# Free everything a dropped table had: its data pages and their chains, every
+# index's tree (1.17.0: the named ones too), its schema page. `entry` is a copy
+# of its directory entry and `schema` of its schema page; `buf` is scratch.
+#
+# 1.17.1: the schema page is read once and checked, by the caller — its failed
+# read left a recycled page in the buffer, whose "index roots" were then freed —
+# and the table goes even when a page of it cannot be read: what is behind that
+# page leaks, where its stale bytes used to be followed into another table.
+fn _tbl_free_all(fd, hdr, entry, schema, buf): i64 {
+    var ncols = _sch_ncols_clamped(schema);
+    _tbl_free_chain(fd, hdr, entry, schema, ncols, row_compute_size(schema, ncols), buf, 0 - 1);
+    _ix_free_all(fd, hdr, schema);
+    page_free(fd, hdr, load64(entry + TBL_SCHEMA));
+    return 0;
+}
+
+# Free a table's data pages, and the BYTES / TEXT chains their rows name: every
+# chain column's when `only` is -1 (DROP TABLE), column `only`'s (ALTER ... DROP
+# COLUMN, whose new pages name the rest), or none when it is -2 (ADD COLUMN).
+# `buf` is a scratch page. A page that cannot be read ends the walk, and what it
+# led to leaks.
+fn _tbl_free_chain(fd, hdr, entry, schema, ncols, row_sz, buf, only): i64 {
+    var chains = 0;
+    var off = 0;
+    if (only == (0 - 1)) { chains = _tbl_has_bytes(schema, ncols); }
+    if (only >= 0) {
+        chains = _col_is_chain(load64(schema + SCH_START + only * SCH_ENTRY_SZ + SCH_CTYPE));
+        off = row_field_offset(schema, ncols, only);
+    }
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, entry, row_sz);
+    var cur = _dp_step(fd, hdr, &w, buf);
+    while (cur != 0) {
+        if (chains != 0) {
+            var nr = _dp_nrows_clamped(buf, row_sz);
+            for (var ri = 0; ri < nr; ri = ri + 1) {
+                var rp = buf + DP_DATA + ri * row_sz;
+                if (only < 0) { _tbl_free_row_bytes(fd, hdr, rp, schema, ncols); }
+                else { _bytes_free_chain(fd, hdr, row_read_bytes_page(rp, off)); }
+            }
+        }
+        page_free(fd, hdr, cur);
+        cur = _dp_step(fd, hdr, &w, buf);
+    }
+    if (load64(&w + DW_ERR) != 0) { _pt_err("patra: a damaged data page chain was freed only in part"); }
+    return 0;
+}
+
+# Insert a row into table `idx`, and its entries into every index. `lpc` -> the
+# handle's 3-word tail-page cache (idx, page, gen); see the note at the top of
+# this file.
+fn tbl_insert(fd, hdr, idx, row_data, row_sz, lpc, schema, ncols): i64 {
     # Defence in depth: tbl_create rejects a schema whose row cannot fit a page,
     # but a row wider than the data area would silently overflow the fresh-page
-    # memcpy below, so refuse it here too rather than trusting the schema on
+    # copy below, so refuse it here too rather than trusting the schema on
     # disk. (audit 2026-08-18 S0-1)
     if (row_sz > PAGE_SIZE - DP_DATA) { return PATRA_ERR_ROWSZ; }
     var entry = _tbl_entry(hdr, idx);
@@ -510,35 +626,30 @@ fn tbl_insert(fd, hdr, idx, row_data, row_sz, lpc): i64 {
     # HDR_COMMITGEN) at the top of this locked op, so a stale gen here means a
     # commit landed on another handle/process since we cached — walk afresh.
     var gen = load64(hdr + HDR_COMMITGEN);
-    var hit = 0;
-    if (load64(lpc) == idx) {
-        if (load64(lpc + 16) == gen) { hit = 1; }
-    }
-
+    var owner = load64(entry + TBL_SCHEMA);
+    var w[96];                       # DW_SZ
     var cur = 0;
-    if (hit == 1) {
-        cur = load64(lpc + 8);
-        page_read(fd, cur, buf);
-    } else {
-        cur = load64(entry + TBL_ROOT);
-        page_read(fd, cur, buf);
-        # 1.14.0: bounded — see the note in tbl_drop. A cyclic DP_NEXT spun
-        # this tail-walk forever with the write lock held.
-        var thops = 0;
-        var tmax = load64(hdr + HDR_PGCOUNT);
-        if (tmax < 1) { tmax = 1; }
-        var tstop = 0;
-        while (tstop == 0) {
-            if (load64(buf + DP_NEXT) == 0) { tstop = 1; continue; }
-            thops = thops + 1;
-            if (thops > tmax) { tstop = 1; continue; }
-            cur = load64(buf + DP_NEXT);
-            page_read(fd, cur, buf);
+    if (load64(lpc) == idx) {
+        if (load64(lpc + 16) == gen) {
+            _dp_walk(&w, load64(lpc + 8), owner, 0, row_sz);
+            # This handle wrote that page, so it is stamped. Anything else there
+            # now — a free page at the end of its list looks like an empty,
+            # unstamped one — is not it.
+            store64(&w + DW_STRICT, 1);
+            cur = _tbl_tail(fd, hdr, &w, buf);
         }
     }
-
-    var nrows = _dp_nrows_clamped(buf, row_sz);
-    var used = DP_DATA + nrows * row_sz;
+    if (cur == 0) {
+        _dp_walk_tbl(&w, entry, row_sz);
+        cur = _tbl_tail(fd, hdr, &w, buf);
+    }
+    if (cur == 0) {
+        # 1.17.1: a chain that cannot be followed to its end takes no row. The
+        # reads were unchecked, and the row went onto whatever page number the
+        # last good buffer led to, over it.
+        pg_free(buf);
+        return load64(&w + DW_ERR);
+    }
 
     # 1.17.0: every page_write is checked, and a row whose page did not reach
     # the file is not counted, cached or reported stored. All three results
@@ -547,74 +658,100 @@ fn tbl_insert(fd, hdr, idx, row_data, row_sz, lpc): i64 {
     # counting it and indexed a ref to a slot that held nothing. agnostic counted
     # an audit entry appended that was not there, and its next start reported
     # the trail altered. (issue 2026-11-05, from agnostic)
-    if (used + row_sz <= PAGE_SIZE) {
-        memcpy(buf + used, row_data, row_sz);
-        store64(buf + DP_NROWS, nrows + 1);
-        var w1 = page_write(fd, cur, buf);
-        if (w1 != PATRA_OK) { pg_free(buf); return w1; }
-        _tbl_last_ref_set(_bt_mkref(cur, nrows));
-        store64(lpc, idx);
-        store64(lpc + 8, cur);
-        store64(lpc + 16, gen);
-    } else {
-        # The new tail is written BEFORE the old tail is linked to it, so no
-        # failure leaves the chain naming a page that is not a data page. In the
-        # old order (link, then write) a failed second write left the old tail
-        # pointing at a free-list node, which every scan then read as a data
-        # page — its FP_NEXT taken for a row count. A failed write here gives
-        # the page back: page_alloc took it off the free list without writing
-        # it, or grew the file for it, and the on-disk list may still name it.
-        var nbuf = pg_alloc();
+    var nrows = _dp_nrows_clamped(buf, row_sz);
+    var ref = _bt_mkref(cur, nrows);
+    var r = PATRA_OK;
+    var npg = 0;
+    var nbuf = 0;
+    var intx = wal_is_active(fd);
+    _dp_stamp(buf, owner);
+    # A tail's link is 0, unless it named a page the table never got (see
+    # DpWalk): it must not name one this table is never given.
+    store64(buf + DP_NEXT, 0);
+    if (DP_DATA + (nrows + 1) * row_sz > PAGE_SIZE) {
+        nbuf = pg_alloc();
         if (nbuf == 0) { pg_free(buf); return PATRA_ERR_IO; }
-        var npg = page_alloc(fd, hdr);
+        npg = page_alloc(fd, hdr);
         if (npg == 0) { pg_free(nbuf); pg_free(buf); return PATRA_ERR_FULL; }
+        ref = _bt_mkref(npg, 0);
         page_init_data(nbuf);
-        memcpy(nbuf + DP_DATA, row_data, row_sz);
-        store64(nbuf + DP_NROWS, 1);
-        var w2 = page_write(fd, npg, nbuf);
-        pg_free(nbuf);
-        if (w2 == PATRA_OK) {
-            store64(buf + DP_NEXT, npg);
-            w2 = page_write(fd, cur, buf);
+        _dp_stamp(nbuf, owner);
+        store64(buf + DP_NEXT, npg);
+        # The new tail is written BEFORE the old one is linked to it (1.17.0), so
+        # no failure leaves the chain naming a page that is not a data page. In
+        # autocommit it joins the chain empty, before any index names it: killed
+        # further on, the table has an empty last page, which the next INSERT
+        # fills. In a transaction it is written once, row and all, below.
+        if (intx == 0) {
+            r = page_write(fd, npg, nbuf);
+            if (r == PATRA_OK) { r = page_write(fd, cur, buf); }
+            if (r != PATRA_OK) {
+                # page_alloc took it off the free list without writing it, or
+                # grew the file for it, and the on-disk list may still name it.
+                page_free(fd, hdr, npg);
+                pg_free(nbuf);
+                pg_free(buf);
+                return r;
+            }
         }
-        if (w2 != PATRA_OK) {
-            page_free(fd, hdr, npg);
-            pg_free(buf);
-            return w2;
-        }
-        _tbl_last_ref_set(_bt_mkref(npg, 0));
-        store64(lpc, idx);
-        store64(lpc + 8, npg);
-        store64(lpc + 16, gen);
     }
 
-    var rc = load64(entry + TBL_NROWS);
-    store64(entry + TBL_NROWS, rc + 1);
-
+    # The entries before the row: one that could not be made refuses the INSERT
+    # with nothing to take back but the others (_ix_insert).
+    r = _ix_insert(fd, hdr, schema, ncols, row_data, ref);
+    if (r == PATRA_OK) {
+        if (npg != 0) {
+            _pt_copy(nbuf + DP_DATA, row_data, row_sz);
+            store64(nbuf + DP_NROWS, 1);
+            r = page_write(fd, npg, nbuf);
+            if (r == PATRA_OK) { if (intx != 0) { r = page_write(fd, cur, buf); } }
+        } else {
+            _pt_copy(buf + DP_DATA + nrows * row_sz, row_data, row_sz);
+            store64(buf + DP_NROWS, nrows + 1);
+            r = page_write(fd, cur, buf);
+        }
+        if (r != PATRA_OK) { _ix_remove(fd, hdr, schema, ncols, row_data, ref); }
+    }
+    if (r != PATRA_OK) { if (npg != 0) { if (intx != 0) { page_free(fd, hdr, npg); } } }
+    pg_free(nbuf);
     pg_free(buf);
+    if (r != PATRA_OK) { return r; }
+
+    store64(lpc, idx);
+    store64(lpc + 8, _bt_ref_pg(ref));
+    store64(lpc + 16, gen);
+    store64(entry + TBL_NROWS, load64(entry + TBL_NROWS) + 1);
     return PATRA_OK;
 }
 
-# Scan all rows (no filter). Returns rows copied.
-# Scan all rows into output buffer, returns count
+# Follow the walk `w` to its last page: that page in `buf`, and its number, or 0
+# with the reason in DW_ERR.
+fn _tbl_tail(fd, hdr, w, buf): i64 {
+    var cur = 0;
+    var pg = _dp_step(fd, hdr, w, buf);
+    while (pg != 0) {
+        cur = pg;
+        pg = _dp_step(fd, hdr, w, buf);
+    }
+    if (load64(w + DW_ERR) != 0) { return 0; }
+    if (load64(w + DW_CUT) != 0) {
+        # The link past the tail was read into `buf`: read the tail back.
+        var r = page_read_checked(fd, hdr, cur, buf);
+        if (r != PATRA_OK) { store64(w + DW_ERR, r); return 0; }
+    }
+    return cur;
+}
+
 # Rows actually addressable on a data page. DP_NROWS is read from disk and is
 # therefore untrusted: a corrupt or hostile value drove both the scan loop bound
 # and the number of bytes copied out. Cap it at what the page can physically
 # hold. (audit 2026-08-18 S0-5)
-fn _dp_nrows_clamped(buf, row_sz): i64 {
-    var nr = load64(buf + DP_NROWS);
-    if (nr < 0) { return 0; }
-    if (row_sz <= 0) { return 0; }
-    var pcap = (PAGE_SIZE - DP_DATA) / row_sz;
-    if (nr > pcap) { nr = pcap; }
-    return nr;
-}
+fn _dp_nrows_clamped(buf, row_sz): i64 { return _dp_nrows_cap(buf, _dp_pcap(row_sz)); }
 
-# Same clamp with the per-page capacity precomputed. The division above is
-# loop-invariant across a chain walk, and paying it per page cost ~7% on
-# read_scan_4t_par when the clamps went in at 1.14.0. The two hot scan loops
-# hoist it with _dp_pcap and call this; every cold path keeps the
-# one-argument form, which is harder to get wrong.
+# Rows a page can hold. The division is loop-invariant across a chain walk, and
+# paying it per page cost ~7% on read_scan_4t_par when the clamps went in at
+# 1.14.0, so the scans hoist it and call _dp_nrows_cap; every cold path keeps the
+# form above, which is harder to get wrong.
 fn _dp_pcap(row_sz): i64 {
     if (row_sz <= 0) { return 0; }
     return (PAGE_SIZE - DP_DATA) / row_sz;
@@ -627,137 +764,62 @@ fn _dp_nrows_cap(buf, pcap): i64 {
     return nr;
 }
 
-# `cap` is the number of rows `out` can hold. Currently unused in-tree, but
-# bounded regardless: an unbounded memcpy driven by an on-disk DP_NROWS is not
-# something to leave lying around for a future caller. (audit 2026-08-18 S0-5)
-fn tbl_scan(fd, hdr, idx, out, row_sz, cap): i64 {
-    var entry = _tbl_entry(hdr, idx);
-    var cur = load64(entry + TBL_ROOT);
-    var buf = pg_alloc();
-    if (buf == 0) { return 0 - 1; }             # 1.16.2: checked
-    var written = 0;
-    var stop = 0;
-
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    var pcap = _dp_pcap(row_sz);
-    while (cur != 0) {
-        hops = hops + 1;
-        if (hops > maxhops) { stop = 1; }
-        if (stop == 0) {
-            page_read(fd, cur, buf);
-            var nrows = _dp_nrows_cap(buf, pcap);
-            if (written + nrows > cap) { nrows = cap - written; }
-            if (nrows > 0) {
-                memcpy(out + written * row_sz, buf + DP_DATA, nrows * row_sz);
-                written = written + nrows;
-            }
-            if (written >= cap) { stop = 1; }
-            cur = load64(buf + DP_NEXT);
-        } else { cur = 0; }
-    }
-
-    pg_free(buf);
-    return written;
-}
-
 # Rows in table `idx`'s data chain, counted page by page (1.16.2), or -1 when
-# no page buffer can be had. TBL_NROWS is a running count that can read LOW:
-# after a power loss in autocommit a data page can reach the disk ahead of the
-# header that counts it. The callers that must not lose a row — ALTER's
-# staging, and a scan whose buffer was sized from TBL_NROWS — count here. Each
-# page's count is clamped as the readers clamp it.
+# they cannot be counted: no page buffer, or a page that cannot be read.
+# TBL_NROWS is a running count that can read LOW: after a power loss in
+# autocommit a data page can reach the disk ahead of the header that counts it.
+# COUNT(*) without a WHERE, and a scan whose buffer was sized from TBL_NROWS,
+# count here.
 fn tbl_chain_rows(fd, hdr, idx, row_sz): i64 {
-    var entry = _tbl_entry(hdr, idx);
-    var cur = load64(entry + TBL_ROOT);
     var buf = pg_alloc();
     if (buf == 0) { return 0 - 1; }
-    var total = 0;
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    while (cur != 0) {
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        total = total + _dp_nrows_clamped(buf, row_sz);
-        cur = load64(buf + DP_NEXT);
-    }
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, _tbl_entry(hdr, idx), row_sz);
+    while (_dp_step(fd, hdr, &w, buf) != 0) { }
     pg_free(buf);
-    return total;
-}
-
-# Take back the row tbl_insert just appended at `ref` (1.16.2), for a statement
-# whose index update failed after the row was stored: the row would otherwise
-# be in the table and missing from its index, which index lookups trust. Only
-# the last row of its page can be taken back, which is where tbl_insert puts it.
-# Returns PATRA_OK, or an error when the page could not be rewritten (the row
-# then stays).
-fn tbl_unappend(fd, hdr, idx, ref, row_sz): i64 {
-    var pg = _bt_ref_pg(ref);
-    var slot = _bt_ref_slot(ref);
-    var buf = _pt_scratch_page();
-    if (buf == 0) { return PATRA_ERR_IO; }
-    var r = page_read_checked(fd, hdr, pg, buf);
-    if (r == PATRA_OK) {
-        if (_dp_nrows_clamped(buf, row_sz) != slot + 1) { r = PATRA_ERR_PAGE; }
-    }
-    if (r == PATRA_OK) {
-        store64(buf + DP_NROWS, slot);
-        r = page_write(fd, pg, buf);
-    }
-    _pt_scratch_free(buf);
-    if (r != PATRA_OK) { return r; }
-    var entry = _tbl_entry(hdr, idx);
-    var rc = load64(entry + TBL_NROWS) - 1;
-    if (rc < 0) { rc = 0; }
-    store64(entry + TBL_NROWS, rc);
-    return PATRA_OK;
+    if (load64(&w + DW_ERR) != 0) { return 0 - 1; }
+    return load64(&w + DW_SEEN);
 }
 
 # Filtered scan — copies matching rows into out, up to `cap`. Returns the
-# count. 1.16.2: when a matching row did not fit, stores 1 at `ovf` (if not 0)
-# — the caller sized `cap` from TBL_NROWS, which can read low, and a full
-# buffer used to end the scan silently short.
-fn tbl_scan_where(fd, hdr, idx, out, row_sz, schema, ncols, pr, cap, ovf): i64 {
-    var entry = _tbl_entry(hdr, idx);
-    var cur = load64(entry + TBL_ROOT);
+# count, or -1 when the table could not be read to its end: the query fails,
+# rather than answer with what it had. 1.16.2: when a matching row did not fit,
+# stores 1 at `ovf` (if not 0) — the caller sized `cap` from TBL_NROWS, which can
+# read low, and a full buffer used to end the scan silently short.
+# 1.17.1: `lim` >= 0 stops the scan once that many rows have matched — a LIMIT
+# with no ORDER BY, which read and tested the whole table for its first rows.
+fn tbl_scan_where(fd, hdr, idx, out, row_sz, schema, ncols, pr, cap, ovf, lim): i64 {
+    if (lim == 0) { return 0; }
     var buf = pg_alloc();
-    # 1.16.2: checked; -1, not an empty result, so the query fails.
     if (buf == 0) { return 0 - 1; }
     var kept = 0;
     var pcap = _dp_pcap(row_sz);
-
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, _tbl_entry(hdr, idx), row_sz);
+    var cur = _dp_step(fd, hdr, &w, buf);
     while (cur != 0) {
-        # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-        # statement with its flock held. See tbl_drop.
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
         var nrows = _dp_nrows_cap(buf, pcap);
-        for (var i = 0; i < nrows; i = i + 1) {
+        var i = 0;
+        var rptr = buf + DP_DATA;
+        while (i < nrows) {
             # `kept` is bounded by the caller's capacity, never by TBL_NROWS.
-            # The result buffer is sized from the table directory's TBL_NROWS
-            # while this loop was bounded only by the sum of per-page DP_NROWS,
-            # and nothing reconciled the two. (audit 2026-08-18 S0-5)
-            var rptr = buf + DP_DATA + i * row_sz;
-            if (where_eval(rptr, schema, ncols, pr)) {
+            # (audit 2026-08-18 S0-5)
+            if (where_eval(rptr, schema, ncols, pr) != 0) {
                 if (kept < cap) {
-                    memcpy(out + kept * row_sz, rptr, row_sz);
+                    _pt_copy(out + kept * row_sz, rptr, row_sz);
                     kept = kept + 1;
+                    if (kept == lim) { i = nrows; cur = 0; }
                 } else {
                     if (ovf != 0) { store64(ovf, 1); }
                 }
             }
+            i = i + 1;
+            rptr = rptr + row_sz;
         }
-        cur = load64(buf + DP_NEXT);
+        if (cur != 0) { cur = _dp_step(fd, hdr, &w, buf); }
     }
-
     pg_free(buf);
+    if (load64(&w + DW_ERR) != 0) { return 0 - 1; }
     return kept;
 }
 
@@ -786,21 +848,34 @@ fn _tbl_free_heads(fd, hdr, heads, n): i64 {
     return 0;
 }
 
-# Update matching rows in-place. Returns PATRA_OK or error.
-# Update matching rows in-place
-fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
+# Take row `row`'s entries at `ref` out of the first `n` of the indexes `uks`
+# (slots) / `ucol` (columns), where its key is not the one `other` has. 1 when one
+# could not be. tbl_update: the old entries once the page is written, or the new
+# ones when it could not be.
+fn _upd_entries_out(fd, hdr, schema, ncols, uks, ucol, n, row, other, ref): i64 {
+    var bad = 0;
+    for (var j = 0; j < n; j = j + 1) {
+        var c = load64(ucol + j * 8);
+        var key = _idx_key_from_row(schema, ncols, c, row);
+        if (key != _idx_key_from_row(schema, ncols, c, other)) {
+            btree_remove_ref(fd, hdr, load64(_ix_root_at(schema, load64(uks + j * 8))), key, ref);
+            if (_bt_err_get() != 0) { bad = 1; }
+        }
+    }
+    return bad;
+}
+
+# Update matching rows in-place. Returns PATRA_OK or error. `list` / `nlist`:
+# the pages to visit, 0 = the whole table (_dp_walk_list). The caller has run
+# where_validate_types.
+fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr, list, nlist): i64 {
     var entry = _tbl_entry(hdr, idx);
-    var cur = load64(entry + TBL_ROOT);
+    var owner = load64(entry + TBL_SCHEMA);
     var buf = pg_alloc();
     if (buf == 0) { return PATRA_ERR_IO; }      # 1.16.2: checked
     var nsets = load64(pr + PR_COUNT);
     var naff = 0;
     _tbl_rows_affected_set(0);
-
-    # WHERE conditions are type-checked before any row is touched, same as the
-    # SET list below. (audit 2026-08-18 S2-7)
-    var wvu = where_validate_types(schema, ncols, pr);
-    if (wvu != PATRA_OK) { pg_free(buf); return wvu; }
 
     # Validate every SET value's type against its column BEFORE touching a row.
     # Done up-front, not mid-loop, so a bad statement cannot leave a partial
@@ -832,16 +907,19 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
                 pg_free(buf);
                 return PATRA_ERR_ROWSZ;
             }
+            # 1.17.1: nor one with a NUL in it (row.cyr _str_has_nul).
+            if (_str_has_nul(load64(vset + SET_SPTR), load64(vset + SET_SLEN)) != 0) {
+                pg_free(buf);
+                return PATRA_ERR_PARAM;
+            }
         }
     }
 
     # The indexes whose column is SET (1.17.0: every index slot — the primary
     # and the named ones; it was the primary alone). `uks` holds their slots,
-    # `ucol` their columns; per row, `uoldk` / `unewk` the keys before and after.
+    # `ucol` their columns.
     var uks[64];         # at most 1 + SCH_XIDX_MAX = 8 slots
     var ucol[64];
-    var uoldk[64];
-    var unewk[64];
     var nuk = 0;
     var nslots = _ix_slots(schema);
     for (var uk = 0; uk < nslots; uk = uk + 1) {
@@ -862,6 +940,17 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
                 nuk = nuk + 1;
             }
         }
+    }
+
+    # `orig` keeps a page as it was read while its rows change in `buf` (only
+    # when an index is touched): a refused row goes back from it, and it has the
+    # keys whose entries come out once the page is written. `umod` marks the rows
+    # changed, a bit each (a page holds at most 509).
+    var orig = 0;
+    var umod[64];
+    if (nuk > 0) {
+        orig = pg_alloc();
+        if (orig == 0) { pg_free(buf); return PATRA_ERR_IO; }
     }
 
     var uheads[128];     # per SET item (MAX_SET_ITEMS 15): its new TEXT chain
@@ -891,6 +980,7 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
         if (pold == 0) { _pt_free(pnew); pnew = 0; }
         if (pnew == 0) {
             _pt_free(pold);
+            pg_free(orig);
             pg_free(buf);
             return PATRA_ERR_IO;
         }
@@ -907,18 +997,14 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
         store64(&uoff + s0 * 8, row_field_offset(schema, ncols, c0));
     }
     var ufail = 0;
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, entry, row_sz);
+    if (list != 0) { _dp_walk_list(&w, list, nlist); }
+    var cur = _dp_step(fd, hdr, &w, buf);
     while (cur != 0) {
-        # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-        # statement with its flock held. See tbl_drop.
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
         var nrows = _dp_nrows_clamped(buf, row_sz);
-        var modified = 0;
         var pmod = 0;
+        _pt_zero(&umod, 64);
 
         for (var i = 0; i < nrows; i = i + 1) {
             var rptr = buf + DP_DATA + i * row_sz;
@@ -945,25 +1031,12 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
                             }
                         }
                     }
-                    # The row is copied before it changes, so a refused index
-                    # insert can put it back.
-                    var ucopy = 0;
-                    if (uok == 1) {
-                        if (nuk > 0) {
-                            ucopy = _pt_scratch_page();
-                            if (ucopy == 0) { uok = 0; }
-                        }
-                    }
                     if (uok == 0) {
                         _tbl_free_heads(fd, hdr, &uheads, nsets);
                         ufail = PATRA_ERR_IO;
                     } else {
-                        if (ucopy != 0) {
-                            memcpy(ucopy, rptr, row_sz);
-                            for (var oj = 0; oj < nuk; oj = oj + 1) {
-                                store64(&uoldk + oj * 8,
-                                  _idx_key_from_row(schema, ncols, load64(&ucol + oj * 8), rptr));
-                            }
+                        if (orig != 0) {
+                            if (pmod == 0) { _pt_copy(orig, buf, PAGE_SIZE); }
                         }
                         for (var s = 0; s < nsets; s = s + 1) {
                             var set = pr + PR_ITEMS + s * SET_SZ;
@@ -982,46 +1055,27 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
                                 row_write_str(rptr, coff, load64(set + SET_SPTR), load64(set + SET_SLEN));
                             }
                         }
-                        # The new index entry goes in before the old one comes out:
-                        # an insert can be refused (it allocates, and can split), a
-                        # removal cannot (_bt_spare). A refused insert restores the
-                        # row and gives its new chains back.
-                        # 1.17.0: every index whose key changed takes its new
-                        # entry first; a refusal at any of them takes back the
-                        # new entries already made, and the row is restored.
-                        if (ucopy != 0) {
-                            var ref = _bt_mkref(cur, i);
-                            var ifail = 0 - 1;
-                            for (var nj = 0; nj < nuk; nj = nj + 1) {
-                                var nkey = _idx_key_from_row(schema, ncols, load64(&ucol + nj * 8), rptr);
-                                store64(&unewk + nj * 8, nkey);
-                                if (ifail < 0) {
-                                    if (nkey != load64(&uoldk + nj * 8)) {
-                                        var nra = _ix_root_at(schema, load64(&uks + nj * 8));
-                                        store64(nra, btree_insert(fd, hdr, load64(nra), nkey, ref));
-                                        if (_bt_err_get() != 0) { ifail = nj; }
+                        # Every index whose key changed takes its new entry now,
+                        # before the page is written; a refusal at any of them
+                        # takes back the new entries already made, and the row
+                        # and its chains. The old entries come out after the
+                        # page write, below.
+                        var ref = _bt_mkref(cur, i);
+                        var rwas = orig + DP_DATA + i * row_sz;        # read only when nuk > 0
+                        for (var nj = 0; nj < nuk; nj = nj + 1) {
+                            if (uok == 1) {
+                                var nkc = load64(&ucol + nj * 8);
+                                var nkey = _idx_key_from_row(schema, ncols, nkc, rptr);
+                                if (nkey != _idx_key_from_row(schema, ncols, nkc, rwas)) {
+                                    btree_insert(fd, hdr,
+                                      load64(_ix_root_at(schema, load64(&uks + nj * 8))), nkey, ref);
+                                    if (_bt_err_get() != 0) {
+                                        uok = 0;
+                                        _upd_entries_out(fd, hdr, schema, ncols, &uks, &ucol, nj + 1, rptr, rwas, ref);
+                                        _pt_copy(rptr, rwas, row_sz);
                                     }
                                 }
                             }
-                            if (ifail >= 0) {
-                                for (var bj = 0; bj <= ifail; bj = bj + 1) {
-                                    if (load64(&unewk + bj * 8) != load64(&uoldk + bj * 8)) {
-                                        btree_remove_ref(fd, hdr, load64(_ix_root_at(schema, load64(&uks + bj * 8))),
-                                          load64(&unewk + bj * 8), ref);
-                                    }
-                                }
-                                memcpy(rptr, ucopy, row_sz);
-                                uok = 0;
-                            } else {
-                                for (var rj = 0; rj < nuk; rj = rj + 1) {
-                                    if (load64(&unewk + rj * 8) != load64(&uoldk + rj * 8)) {
-                                        btree_remove_ref(fd, hdr, load64(_ix_root_at(schema, load64(&uks + rj * 8))),
-                                          load64(&uoldk + rj * 8), ref);
-                                        if (_bt_err_get() != 0) { ufail = PATRA_ERR_IO; }
-                                    }
-                                }
-                            }
-                            _pt_scratch_free(ucopy);
                         }
                         if (uok == 0) {
                             _tbl_free_heads(fd, hdr, &uheads, nsets);
@@ -1042,7 +1096,7 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
                                     npend = npend + 1;
                                 }
                             }
-                            modified = 1;
+                            store8(&umod + i / 8, load8(&umod + i / 8) | (1 << (i % 8)));
                             naff = naff + 1;
                             pmod = pmod + 1;
                         }
@@ -1055,9 +1109,27 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
         # their new chains are live once the page is, and their old ones go.
         # 1.17.0: checked; if the write fails the page on disk still names the
         # old chains, so the new ones are given back instead, and the update
-        # stops there.
-        if (modified != 0) {
+        # stops there. 1.17.1: and so with the index entries, which went over
+        # before the write, whether or not it then failed.
+        if (pmod != 0) {
+            _dp_stamp(buf, owner);
             var uw = page_write(fd, cur, buf);
+            for (var mi = 0; mi < nrows; mi = mi + 1) {
+                if (nuk > 0) {
+                    if ((load8(&umod + mi / 8) & (1 << (mi % 8))) != 0) {
+                        var rout = orig + DP_DATA + mi * row_sz;      # whose entries go: the old row's,
+                        var rin = buf + DP_DATA + mi * row_sz;
+                        if (uw != PATRA_OK) {                         # or the new one's
+                            rin = rout;
+                            rout = buf + DP_DATA + mi * row_sz;
+                        }
+                        var mref = _bt_mkref(cur, mi);
+                        if (_upd_entries_out(fd, hdr, schema, ncols, &uks, &ucol, nuk, rout, rin, mref) != 0) {
+                            ufail = PATRA_ERR_IO;
+                        }
+                    }
+                }
+            }
             if (uw == PATRA_OK) { _tbl_free_heads(fd, hdr, pold, npend); }
             else {
                 _tbl_free_heads(fd, hdr, pnew, npend);
@@ -1066,32 +1138,43 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
             }
         }
         npend = 0;
-        cur = load64(buf + DP_NEXT);
-        if (ufail != 0) { cur = 0; }
+        cur = 0;
+        if (ufail == 0) { cur = _dp_step(fd, hdr, &w, buf); }
     }
+    if (ufail == 0) { ufail = load64(&w + DW_ERR); }
 
     if (pold != 0) { _pt_free(pold); }
     if (pnew != 0) { _pt_free(pnew); }
+    pg_free(orig);
     pg_free(buf);
     _tbl_rows_affected_set(naff);
     return ufail;
 }
 
-# Delete matching rows with page compaction. Returns PATRA_OK.
-# Delete matching rows with page compaction
-fn tbl_delete(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
-    var wvd = where_validate_types(schema, ncols, pr);
-    if (wvd != PATRA_OK) { return wvd; }
+# The handle's tail-page cache `lpc` names page `from` of table `idx`, which is
+# leaving the chain: make it `to`, a page that stays (tbl_insert walks on from
+# there). 1.17.1 — every DELETE dropped the cache, so a delete-then-insert loop
+# walked the whole chain for each insert.
+fn _lp_move(lpc, idx, from, to): i64 {
+    if (load64(lpc) == idx) {
+        if (load64(lpc + 8) == from) { store64(lpc + 8, to); }
+    }
+    return 0;
+}
+
+# Delete matching rows with page compaction. Returns PATRA_OK or error. `list`
+# and `nlist` as for tbl_update, and the WHERE validated by the caller too;
+# `lpc` as for tbl_insert.
+fn tbl_delete(fd, hdr, idx, row_sz, schema, ncols, pr, list, nlist, lpc): i64 {
     var entry = _tbl_entry(hdr, idx);
-    var cur = load64(entry + TBL_ROOT);
+    var owner = load64(entry + TBL_SCHEMA);
+    var intx = wal_is_active(fd);
+    _tbl_rows_affected_set(0);
     var buf = pg_alloc();
-    var prevbuf = pg_alloc();
-    # 1.16.2: checked, before any row is touched.
-    if (buf == 0) { pg_free(prevbuf); return PATRA_ERR_IO; }
-    if (prevbuf == 0) { pg_free(buf); return PATRA_ERR_IO; }
-    var prev = 0;
-    var deleted = 0;
-    var derr = 0;
+    var nb = pg_alloc();         # the page without its deleted rows
+    var obuf = pg_alloc();       # the page before or after it
+    var ok = 1;
+    if (buf == 0 || nb == 0 || obuf == 0) { ok = 0; }
 
     # 1.17.0: the BYTES / TEXT chains of a page's deleted rows are freed once
     # the page that drops the rows is written, not as each row is matched. A
@@ -1104,141 +1187,117 @@ fn tbl_delete(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
         if (_col_is_chain(load64(schema + SCH_START + cq * SCH_ENTRY_SZ + SCH_CTYPE))) { nchain = nchain + 1; }
     }
     var pchain = 0;
-    var npc = 0;
-    if (nchain > 0) {
+    if (ok != 0 && nchain > 0) {
         pchain = _pt_alloc(_dp_pcap(row_sz) * nchain * 8);
-        if (pchain == 0) {
-            pg_free(prevbuf);
-            pg_free(buf);
-            return PATRA_ERR_IO;
-        }
+        if (pchain == 0) { ok = 0; }
     }
+    if (ok == 0) { pg_free(buf); pg_free(nb); pg_free(obuf); return PATRA_ERR_IO; }
 
-    # Check for B-tree index
-    var dic = load64(schema + SCH_IDX_COL);
-    var dir = load64(schema + SCH_IDX_ROOT);
-    var doff = 0;
-    if (dic >= 0) {
-        if (dic < ncols) {
-            doff = row_field_offset(schema, ncols, dic);
-        } else {
-            dic = 0 - 1;
-        }
-    }
-
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
+    var prev = 0;
+    var deleted = 0;
+    var derr = PATRA_OK;
+    var gonebits[64];                # the page's deleted rows, a bit each
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, entry, row_sz);
+    if (list != 0) { _dp_walk_list(&w, list, nlist); }
+    var cur = _dp_step(fd, hdr, &w, buf);
     while (cur != 0) {
-        # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-        # statement with its flock held. See tbl_drop.
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
         var nrows = _dp_nrows_clamped(buf, row_sz);
         var kept = 0;
-        var pdel = 0;
-
+        var npc = 0;
+        _pt_zero(&gonebits, 64);
         for (var i = 0; i < nrows; i = i + 1) {
             var rptr = buf + DP_DATA + i * row_sz;
-            if (where_eval(rptr, schema, ncols, pr)) {
-                # Note the chains this row owns before the compaction below
-                # overwrites its slot; they are freed once the page is written.
-                npc = _tbl_row_heads(rptr, schema, ncols, pchain, npc);
-                pdel = pdel + 1;
-                # Invalidate B-tree entry
-                if (dic >= 0) {
-                    if (dir != 0) {
-                        var dkey = _idx_key_from_row(schema, ncols, dic, rptr);
-                        var dref = _bt_mkref(cur, i);
-                        btree_remove_ref(fd, hdr, dir, dkey, dref);
-                        if (_bt_err_get() != 0) { derr = 1; }
-                    }
-                }
-                # 1.17.0: and in every named index.
-                if (_ix_named_remove(fd, hdr, schema, ncols, rptr, _bt_mkref(cur, i)) != 0) { derr = 1; }
-                deleted = deleted + 1;
+            if (where_eval(rptr, schema, ncols, pr) != 0) {
+                if (kept == i) { _pt_copy(nb, buf, PAGE_SIZE); }          # the first
+                store8(&gonebits + i / 8, load8(&gonebits + i / 8) | (1 << (i % 8)));
+                if (nchain > 0) { npc = _tbl_row_heads(rptr, schema, ncols, pchain, npc); }
             } else {
-                if (kept != i) {
-                    # The survivor moves down a slot. Its index entry must move
-                    # with it — a (page, slot) ref left naming the old slot is
-                    # how DELETE silently desynced the index from the rows.
-                    # Repoint BEFORE the memcpy, while rptr still holds the row
-                    # at its old address. (audit 2026-08-18 S2-4)
-                    if (dic >= 0) {
-                        if (dir != 0) {
-                            var mkey = _idx_key_from_row(schema, ncols, dic, rptr);
-                            btree_update_ref(fd, hdr, dir, mkey,
-                              _bt_mkref(cur, i), _bt_mkref(cur, kept));
-                            if (_bt_err_get() != 0) { derr = 1; }
-                        }
-                    }
-                    # 1.17.0: and in every named index.
-                    var xrp = _ix_named_repoint(fd, hdr, schema, ncols, rptr,
-                      _bt_mkref(cur, i), _bt_mkref(cur, kept));
-                    if (xrp != 0) { derr = 1; }
-                    memcpy(buf + DP_DATA + kept * row_sz, rptr, row_sz);
-                }
+                if (kept != i) { _pt_copy(nb + DP_DATA + kept * row_sz, rptr, row_sz); }
                 kept = kept + 1;
             }
         }
+        var pdel = nrows - kept;
+        var dw = PATRA_OK;
+        if (pdel > 0) {
+            # The page first, then what named its rows (see above). 1.17.0:
+            # checked — a failed write leaves the page as it was, its rows not
+            # counted deleted, their chains and entries kept. In a transaction
+            # an emptied page is not written just to be unlinked.
+            store64(nb + DP_NROWS, kept);
+            _dp_stamp(nb, owner);
+            if (kept > 0 || intx == 0) { dw = page_write(fd, cur, nb); }
+            if (dw == PATRA_OK) {
+                deleted = deleted + pdel;
+                if (_del_entries(fd, hdr, schema, ncols, buf, nrows, row_sz, cur, &gonebits) != 0) {
+                    derr = PATRA_ERR_IO;
+                }
+                _tbl_free_heads(fd, hdr, pchain, npc);
+            }
+        }
 
-        var next = load64(buf + DP_NEXT);
-
-        # v1.13.9: a data page that has just lost its last row is unlinked and
-        # returned to the free list.
+        # v1.13.9: a data page that has just lost its last row leaves the chain
+        # and goes back to the free list.
         #
         # Before this, an emptied page was written back with DP_NROWS = 0 and
         # left in the chain forever, so a table's file grew with the number of
         # rows EVER inserted rather than the number live. sit measured ~0.57 KB
         # per insert reclaimed-never across three delete patterns, and a staging
-        # index that reached 277 MB holding 1,000 live rows. The free list
-        # itself already existed and worked — `page_alloc` pops from it,
-        # `page_free` pushes, and bytes.cyr / btree.cyr both use it. Only the
-        # row-delete path never did. (sit report, 2026-08-19, second finding.)
+        # index that reached 277 MB holding 1,000 live rows. (sit report,
+        # 2026-08-19, second finding.)
         #
-        # The ROOT page is kept even when empty: `TBL_ROOT == 0` means "this
-        # table has no data page at all", which tbl_create refuses to register
-        # and the insert path treats as corrupt. Freeing it would turn an empty
-        # table into a broken one. A table that churns N pages therefore
-        # reclaims N-1 of them, and the survivor is reused by the next insert.
-        # 1.17.0: both writes checked. An emptied page is freed only once its
-        # predecessor no longer links to it — the relink's result was
-        # discarded, and a failed relink left a free-list node in the chain,
-        # read by every scan as a data page. A failed write stops the delete:
-        # the page on disk still holds the rows, so they are not counted
-        # deleted and their chains stay.
-        var freed = 0;
-        var dw = PATRA_OK;
-        if (kept == 0) {
-            if (prev != 0) {
-                page_read(fd, prev, prevbuf);
-                store64(prevbuf + DP_NEXT, next);
-                dw = page_write(fd, prev, prevbuf);
+        # A walk of the whole chain knows the page before this one and unlinks
+        # it there. The ROOT page has none and is kept, empty: `TBL_ROOT == 0`
+        # means "this table has no data page at all", which tbl_create refuses
+        # to register and the insert path treats as corrupt. 1.17.1: a walk of
+        # listed pages does not know it. In a transaction the emptied page takes
+        # the next one's rows instead (_tbl_pull); in autocommit, where a kill
+        # between that one's writes would leave two pages for one set of rows,
+        # the page before is found by walking.
+        var gone = 0;
+        if (kept == 0 && dw == PATRA_OK) {
+            # The page before this one in the CHAIN: `prev` is that only when the
+            # walk follows the chain.
+            var before = 0;
+            if (list != 0) {
+                if (intx == 0) { before = _tbl_before(fd, hdr, entry, row_sz, cur, obuf); }
+                elif (pdel > 0) {
+                    var next = load64(buf + DP_NEXT);
+                    var pl = _tbl_pull(fd, hdr, &w, cur, next, schema, ncols, row_sz, obuf);
+                    if (pl > 0) {
+                        gone = 1;
+                        _lp_move(lpc, idx, next, cur);
+                    }
+                    if (pl == 2) { derr = PATRA_ERR_IO; }
+                    if (pl < 0) { dw = 0 - pl; }
+                }
+            } elif (prev != 0) {
+                before = prev;
+                dw = page_read_checked(fd, hdr, prev, obuf);
+            }
+            if (before != 0 && dw == PATRA_OK) {
+                # An emptied page is freed only once its predecessor no longer
+                # links to it (1.17.0): a failed relink left a free-list node in
+                # the chain.
+                store64(obuf + DP_NEXT, load64(buf + DP_NEXT));
+                _dp_stamp(obuf, owner);
+                dw = page_write(fd, before, obuf);
                 if (dw == PATRA_OK) {
                     page_free(fd, hdr, cur);
-                    freed = 1;
+                    _lp_move(lpc, idx, cur, before);
+                    gone = 1;
                 }
             }
+            # Still in the chain, and not yet written empty.
+            if (gone == 0 && intx != 0 && pdel > 0 && dw == PATRA_OK) { dw = page_write(fd, cur, nb); }
         }
-        if (freed == 0) {
-            if (dw == PATRA_OK) {
-                if (kept != nrows) {
-                    store64(buf + DP_NROWS, kept);
-                    dw = page_write(fd, cur, buf);
-                }
-            }
-            prev = cur;
-        }
-        if (dw == PATRA_OK) { _tbl_free_heads(fd, hdr, pchain, npc); }
-        else {
-            deleted = deleted - pdel;
-            derr = 1;
-            next = 0;
-        }
-        npc = 0;
-        cur = next;
+        if (gone == 0) { prev = cur; }
+        cur = 0;
+        if (dw == PATRA_OK) { cur = _dp_step(fd, hdr, &w, buf); }
+        else { derr = dw; }
     }
+    # The first page's read included, which never enters the loop.
+    if (derr == PATRA_OK) { derr = load64(&w + DW_ERR); }
     if (pchain != 0) { _pt_free(pchain); }
 
     # 1.16.2: never below zero. After a power loss in autocommit a data page
@@ -1250,11 +1309,88 @@ fn tbl_delete(fd, hdr, idx, row_sz, schema, ncols, pr): i64 {
     store64(entry + TBL_NROWS, rc);
     _tbl_rows_affected_set(deleted);
 
-    pg_free(prevbuf);
+    pg_free(obuf);
+    pg_free(nb);
     pg_free(buf);
-    # 1.16.2: an index entry that could not be removed or repointed. Not for
-    # want of memory in autocommit (btree.cyr _bt_spare); the delete itself is
-    # complete, and inside a transaction the error makes commit roll it back.
-    if (derr != 0) { return PATRA_ERR_IO; }
-    return PATRA_OK;
+    # 1.16.2: also an index entry that could not be removed or repointed. Not
+    # for want of memory in autocommit (btree.cyr _bt_spare); the delete itself
+    # is complete, and inside a transaction the error makes commit roll it back.
+    return derr;
+}
+
+# Data page `cur` has been compacted: take the entries of its deleted rows
+# (`gone`, a bit each) out of every index, and move each survivor's that shifted
+# down — a (page, slot) ref left naming the old slot is how DELETE silently
+# desynced the index from the rows (audit 2026-08-18 S2-4). `buf` is the page as
+# it was. 1 when an entry could not be written.
+fn _del_entries(fd, hdr, schema, ncols, buf, nrows, row_sz, cur, gone): i64 {
+    var bad = 0;
+    var kept = 0;
+    for (var i = 0; i < nrows; i = i + 1) {
+        var rp = buf + DP_DATA + i * row_sz;
+        if ((load8(gone + i / 8) & (1 << (i % 8))) != 0) {
+            if (_ix_remove(fd, hdr, schema, ncols, rp, _bt_mkref(cur, i)) != 0) { bad = 1; }
+        } else {
+            if (kept != i) {
+                if (_ix_repoint(fd, hdr, schema, ncols, rp, _bt_mkref(cur, i), _bt_mkref(cur, kept)) != 0) { bad = 1; }
+            }
+            kept = kept + 1;
+        }
+    }
+    return bad;
+}
+
+# The page of table `entry`'s chain whose link is `cur`, in `buf`; 0 when there
+# is none (the root), or the walk to it failed — the page then stays, empty,
+# until a DELETE that walks the chain meets it.
+fn _tbl_before(fd, hdr, entry, row_sz, cur, buf): i64 {
+    var w[96];                       # DW_SZ
+    _dp_walk_tbl(&w, entry, row_sz);
+    var pg = _dp_step(fd, hdr, &w, buf);
+    while (pg != 0) {
+        if (load64(&w + DW_NEXT) == cur) { return pg; }
+        pg = _dp_step(fd, hdr, &w, buf);
+    }
+    return 0;
+}
+
+# In a transaction, DELETE has emptied data page `cur`, one of a list: move the rows of the page
+# after it, `next`, into it, and free `next` (1.17.1). One write does both, the
+# moved rows arriving in `cur` with the link past `next`; the index entries that
+# named them are repointed after it. `nb` is a scratch page.
+#
+# Returns 1 when done; 2 when done but for an index entry that could not be
+# repointed; 0 when there is no page after `cur` to take; or the negated error
+# of a page that could not be read or written, with nothing changed.
+#
+# If `next` is on the list too and not visited yet, `cur`, which now holds its
+# rows, is visited again in its place.
+fn _tbl_pull(fd, hdr, w, cur, next, schema, ncols, row_sz, nb): i64 {
+    if (next == 0 || next == cur) { return 0; }
+    var owner = load64(w + DW_OWNER);
+    var r = page_read_checked(fd, hdr, next, nb);
+    if (r == PATRA_ERR_IO) { return 0 - r; }
+    if (r != PATRA_OK) { return 0; }
+    if (_dp_owned(nb, owner) == 0) { return 0; }
+    _dp_stamp(nb, owner);
+    r = page_write(fd, cur, nb);
+    if (r != PATRA_OK) { return 0 - r; }
+    var out = 1;
+    var n = _dp_nrows_clamped(nb, row_sz);
+    for (var s = 0; s < n; s = s + 1) {
+        if (_ix_repoint(fd, hdr, schema, ncols, nb + DP_DATA + s * row_sz,
+            _bt_mkref(next, s), _bt_mkref(cur, s)) != 0) { out = 2; }
+    }
+    # Freed even when an entry still names it: a free page is nobody's, so a
+    # statement that meets that entry knows it is stale (lib.cyr _dml_plan).
+    page_free(fd, hdr, next);
+    var list = load64(w + DW_LIST);
+    var ln = load64(w + DW_N);
+    var at = load64(w + DW_I);
+    var again = 0;
+    for (var i = at; i < ln; i = i + 1) {
+        if (load64(list + i * 8) == next) { store64(list + i * 8, 0); again = 1; }
+    }
+    if (again != 0) { store64(w + DW_I, at - 1); }
+    return out;
 }

@@ -12,14 +12,14 @@ one cache across all handles). It is off by default because it **regresses**
 warm / RAM-resident workloads — it duplicates the OS page cache, and its
 single global mutex (`_pc_mtx`) re-serializes the otherwise-lock-free
 concurrent readers (measured ~3× slower on tmpfs; full rationale + numbers in
-[ADR 0003](../adr/0003-opt-in-page-cache.md), summarized at `pcache.cyr:37-47`).
+[ADR 0003](../adr/0003-opt-in-page-cache.md), summarized at the top of `src/pcache.cyr`).
 It pays off only for cold / slow-disk read-heavy work.
 
 The cache module is **mechanism only**. Coherence is the engine's job, and
 rests on five invariants:
 
 **(1) Invalidate-on-write (Variant I).** `page_write` calls `_pc_evict(num)`
-**before** touching disk (`src/page.cyr:43-44`), so no cached page ever
+**before** touching disk (`src/page.cyr`), so no cached page ever
 outlives the disk bytes it mirrors — coherent-by-construction with committed,
 half-written, *or* rolled-back content. The writer holds `LOCK_EX`, so no
 reader observes the gap. This is the single invalidation hook (page_alloc /
@@ -27,25 +27,40 @@ page_free route through `page_write`).
 
 **(2) HDR_COMMITGEN generation gate.** Every committed header write bumps an
 on-disk monotonic counter at header byte 32 (`HDR_COMMITGEN`,
-`src/file.cyr:72`) — formerly reserved, so old files read 0 and there is **no
+`src/file.cyr`) — formerly reserved, so old files read 0 and there is **no
 format/version break** (`PATRA_VER` stays 1). Every locked op calls
-`_pc_refresh` (`src/lib.cyr:206`), which re-reads the header and runs
+`_pc_refresh` (`src/lib.cyr`), which re-reads the header and runs
 `_pc_check`. So a commit by **another** handle or process — pages our process
-can't reach to evict — trips a full cache flush. `_pc_check` uses `!=` (not
-`>`), so a WAL-recovery generation *rewind* also flushes (`pcache.cyr:182`).
+can't reach to evict — drops that database's pages. `_pc_check` uses `!=` (not
+`>`), so a WAL-recovery generation *rewind* also drops them.
+
+**The label is per database (v1.17.1).** It was one number for the whole cache,
+though each database counts its own commits from 0. With two databases open, a
+commit to B through this process set the label to B's generation; if another
+process had moved A to the same number meanwhile, A's next statement found the
+label current and kept A's old pages — and the next `UPDATE` wrote them back over
+the other process's commit. The registry that maps an fd to its database
+(`_pc_reg_*`) now holds the generation too, the same for every handle of one
+database.
 
 **(3) Publish-inside-LOCK_EX invariant.** A same-process writer both evicts
-its changed pages (via `page_write`) **and** calls `_pc_set_gen(newgen)`
-inside its `LOCK_EX` (`_db_hdr_commit`, `src/lib.cyr:283-285`; explicit-txn
-commit, `:1130-1132`). So a subsequent same-process reader finds
-`gen == _pc_gen` and does **not** needlessly flush — only a cross-process
-bump (which can't reach our `_pc_gen`) trips `_pc_check`'s `!=` flush.
+its changed pages (via `page_write`) **and** calls `_pc_set_gen(fd, newgen)`
+inside its `LOCK_EX` (`_db_hdr_commit`; `patra_commit`). So a subsequent
+same-process reader finds the label current and does **not** needlessly flush —
+only a cross-process bump (which can't reach our label) trips `_pc_check`.
 
 **(4) Defensive rollback flush.** `patra_rollback` calls `_pc_flush()`
-(`src/lib.cyr:1150`) because `wal_rollback` restores before-images via raw
+because `wal_rollback` restores before-images via raw
 `sys_write`, bypassing `page_write`'s eviction. The txn's own writes already
 evicted those pages, so this is belt-and-suspenders — but a stale page here
 would be a silent correctness hole, so it flushes unconditionally.
+
+**(4a) One id, one path (v1.17.1).** The key is `(HDR_DBID, page)`
+([ADR-0004](../adr/0004-per-database-wal-and-cache-identity.md)), and `cp`
+copies the id. A handle whose id is already registered under another path is left
+unregistered: it never reads the cache, and its writes flush it
+(`pc_register`, `_pc_evict`). The same file opened by two spellings of its path
+loses the cache on the second, not correctness.
 
 **(4b) Recovery replay (v1.16.0).** WAL recovery replays before-images with
 raw writes too, and since 1.16.0 it runs before any locked statement, not only
@@ -62,6 +77,11 @@ commit is **gen-VISIBLE before it is DURABLE**. Visibility is correct;
 durability is unchanged from the no-cache baseline — a crash loses unsynced
 commits *and* the in-memory cache together, so no committed-but-cached page
 ever survives a write that didn't.
+
+**The pool is published last (v1.13.11).** `_pc_alloc` builds its three tables in
+locals, under `_pc_mtx`, and assigns `_pc_keys` — the global its own guard tests —
+after the others. Assigned first, it let a second `patra_cache_enable(1)` arm the
+cache over a pool that was still null.
 
 ## The BYTES/TEXT result caveat (pre-existing TOCTOU) — CLOSED in v1.12.8
 

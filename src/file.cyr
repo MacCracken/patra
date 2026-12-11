@@ -4,15 +4,6 @@
 
 enum PageConst { PAGE_SIZE = 4096; MAX_TABLES = 63; MAX_COLS = 32; }
 
-# Upper bound on how many pages one chain walk may visit (1.14.0). Every data-
-# page and chain-page walk follows a `next` link read straight off disk, so a
-# crafted or torn file can make the chain cyclic — and those walks run inside
-# the statement's flock window, so a cycle hangs every other process on the
-# file. Walks that have the header use HDR_PGCOUNT, which is exact; this is the
-# fallback for the few that do not, and corresponds to page_offset's own
-# ceiling, so it can never reject a chain a valid file could contain.
-enum ChainBound { MAX_CHAIN_PAGES = 1125899906842624; }
-
 # Ceiling on how many index refs an INSERT OR IGNORE probe will collect for one
 # key before giving up and reporting that it cannot decide (1.14.0). 65,536 refs
 # is a 512 KB buffer — far past any real key's live duplicates plus tombstones,
@@ -120,9 +111,14 @@ enum SchOff {
     SCH_ENTRY_SZ = 40;
 }
 
-# Data page layout
+# Data page layout. DP_OWNER (1.17.1) is the upper half of the type word: the
+# schema page of the table the page belongs to, 0 = not recorded. Page types fit
+# in the lower half, and an older patra reads the word only to see whether it is
+# 0 (PAGE_FREE), so a stamped page is an ordinary data page to it.
+# docs/adr/0007-data-page-owner.md
 enum DPOff {
     DP_TYPE = 0;
+    DP_OWNER = 4;
     DP_NROWS = 8;
     DP_NEXT = 16;
     DP_DATA = 24;
@@ -152,8 +148,36 @@ fn _pt_seek(fd, off): i64 {
 # since cyrius 6.7.12, LockFileEx / UnlockFileEx on one sentinel byte past any
 # data, which excludes other handles' locks and nothing else). Before 6.7.12
 # Windows had no flock and xflock returned -1 for every call.
+#
+# 1.17.1: a lock wait cut short by a signal (EINTR, a handler installed without
+# SA_RESTART) is taken up again. It came back as a failed lock, and a writer
+# whose lock failed went on without one.
 fn _pt_flock(fd, op): i64 {
-    return xflock(fd, op);
+    var r = xflock(fd, op);
+    while (_pt_flock_interrupted(r) != 0) { r = xflock(fd, op); }
+    return r;
+}
+
+fn _pt_flock_interrupted(r): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (r == 0 - EINTR) { return 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (r == 0 - EINTR) { return 1; }
+    #endif
+    return 0;
+}
+
+# May a statement run when its lock could not be had (1.17.1)? No, where the
+# target's lock is known to work on a file — Linux, macOS, Windows since cyrius
+# 6.7.12: a failure there (ENOLCK, a closed descriptor) leaves other writers
+# unexcluded, and a statement that went ahead wrote beside them. agnos keeps
+# going as before: patra has no agnos run to say which of its filesystems lock.
+fn _pt_lock_optional(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 1;
+    #endif
+    return 0;
 }
 
 # Did a non-blocking flock fail only because another description holds a
@@ -268,21 +292,27 @@ fn _pt_fdatasync(fd): i64 {
 # every read after that, or, with `_pt_read_fail_once` 1, that one only. The
 # write seam is the same for _pt_write. Only the reads and writes a failure
 # path depends on go through them: the WAL's before-image read
-# (wal.cyr _wal_log_page_inner) and page_write's write (page.cyr). Neither
-# failure can be produced otherwise — the before-image read was found failing
-# under an emulator (qemu-user's EFAULT race) by reading the code, and a
-# page write fails on EIO or a full disk. `_hits` counts the failures made, so
-# a sweep knows when to stop. Nothing outside tests/ sets these.
+# (wal.cyr _wal_log_page_inner), page_read's read and page_write's write
+# (page.cyr), and the WAL's record write. None can be made to fail otherwise —
+# the before-image read was found failing under an emulator (qemu-user's EFAULT
+# race) by reading the code, and a page write fails on EIO or a full disk.
+# `_hits` counts the failures made, so a sweep knows when to stop.
+# `_pt_write_fail_short` (1.17.1) makes a failing write land that many bytes
+# first, as a disk that fills part-way through one does; negative, the process
+# ends there instead, as one killed between two writes does. Nothing outside
+# tests/ sets these.
 var _pt_read_fail_on = 0;
 var _pt_read_fail_fd = 0;
 var _pt_read_fail_skip = 0;
 var _pt_read_fail_once = 0;
 var _pt_read_fail_hits = 0;
+var _pt_read_fail_pages = 0;       # 1 = page_read's reads count, too (1.17.1)
 var _pt_write_fail_on = 0;
 var _pt_write_fail_fd = 0;
 var _pt_write_fail_skip = 0;
 var _pt_write_fail_once = 0;
 var _pt_write_fail_hits = 0;
+var _pt_write_fail_short = 0;
 
 fn _pt_read(fd, buf, n): i64 {
     if (_pt_read_fail_on != 0) {
@@ -304,6 +334,8 @@ fn _pt_write(fd, buf, n): i64 {
             if (_pt_write_fail_skip == 0) {
                 if (_pt_write_fail_once != 0) { _pt_write_fail_on = 0; }
                 _pt_write_fail_hits = _pt_write_fail_hits + 1;
+                if (_pt_write_fail_short > 0) { return sys_write(fd, buf, _pt_write_fail_short); }
+                if (_pt_write_fail_short < 0) { sys_exit(0); }
                 return 0 - 5;
             }
             _pt_write_fail_skip = _pt_write_fail_skip - 1;
@@ -323,7 +355,7 @@ fn patra_unlock(fd): i64 { return _pt_flock(fd, LOCK_UN); }
 
 # Initialize header buffer with magic and defaults
 fn patra_hdr_init(buf): i64 {
-    memset(buf, 0, PAGE_SIZE);
+    _pt_zero(buf, PAGE_SIZE);
     store32(buf + HDR_MAGIC, PATRA_MAGIC);
     store32(buf + HDR_VER, PATRA_VER);
     store64(buf + HDR_PGCOUNT, 1);
@@ -338,7 +370,6 @@ fn patra_hdr_read(fd, buf): i64 {
 
 # Write header page from buffer to file without fdatasync. Used by the
 # group-commit path (1.8.0) — caller is responsible for syncing later.
-# Write the header page without fdatasync (group-commit path).
 fn patra_hdr_write_nosync(fd, buf): i64 {
     if (_pt_seek(fd, 0) < 0) { return PATRA_ERR_IO; }
     if (sys_write(fd, buf, PAGE_SIZE) != PAGE_SIZE) { return PATRA_ERR_IO; }
@@ -358,7 +389,6 @@ fn patra_hdr_write(fd, buf): i64 {
 # Verify header magic + version + internal bounds. Audit 2026-04-21 §3.7
 # rejects a malformed header that would let `tbl_find` walk past the 63-entry
 # table directory or let `page_alloc` dereference a bogus free-list head.
-# Verify header magic, version, and internal bounds.
 fn patra_hdr_verify(buf): i64 {
     if (load32(buf + HDR_MAGIC) != PATRA_MAGIC) { return PATRA_ERR_MAGIC; }
     var hver = load32(buf + HDR_VER);
@@ -459,6 +489,10 @@ fn _sch_ncols_clamped(schema): i64 {
 # length-carrying (name, namelen, flags) and uses its own AO_* flag bits,
 # so file_open bridges the ABI, including O_EXCL and O_NOFOLLOW since
 # cyrius 6.6.4 (Linux: verbatim passthrough).
+#
+# 1.17.1: the new file's directory entry is synced too (_pt_sync_dir), like a
+# WAL's. Only its contents were: after a power loss a database whose first
+# statements had all answered PATRA_OK could be absent from its directory.
 fn _pt_file_create(path): i64 {
     var fd = file_open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | _pt_cloexec(), 384);
     if (fd < 0) { return 0 - 1; }
@@ -478,6 +512,36 @@ fn _pt_file_create(path): i64 {
         sys_close(fd);
         xunlink(path);
         return 0 - 1;
+    }
+    _pt_sync_dir(path);
+    return fd;
+}
+
+# Open `path`, creating it if it is missing (1.17.1). Returns the fd or a
+# negative value.
+#
+# Two processes opening one missing database at the same time is ordinary (two
+# services started together), and one of them was refused: both found no file,
+# one created it, and the other's O_EXCL create failed — or it opened the file
+# in the instant before its header was written and read nothing. 57 of 1,600
+# opens failed in an 8-process test. The loser of the create now opens what the
+# winner made, and an opener that finds an empty file waits a moment for its
+# header. A file that stays empty is still refused by the caller.
+fn _pt_file_open_or_create(path): i64 {
+    var fd = 0 - 1;
+    var tries = 0;
+    while (tries < 4) {
+        fd = _pt_file_open(path);
+        if (fd < 0) { fd = _pt_file_create(path); }
+        if (fd >= 0) { tries = 4; continue; }
+        tries = tries + 1;
+    }
+    if (fd < 0) { return fd; }
+    var waited = 0;
+    while (waited < 50) {
+        if (xlseek(fd, 0, 2) != 0) { waited = 50; continue; }
+        sleep_ms(2);
+        waited = waited + 1;
     }
     return fd;
 }
@@ -524,7 +588,9 @@ fn _pt_file_open(path): i64 {
 # assumes.
 #
 # Best-effort by design: a platform where the directory cannot be opened for
-# fsync (agnos today) is no worse off than before, so failure is not an error.
+# fsync (agnos today), or whose directory handle refuses the flush (Windows,
+# where FlushFileBuffers wants write access), is no worse off than before, so
+# failure is not an error.
 fn _pt_sync_dir(path): i64 {
     var n = strlen(path);
     var cut = 0 - 1;
@@ -551,6 +617,52 @@ fn _pt_sync_dir(path): i64 {
     if (cut >= 0) { _pt_free(dir); }
     return 0;
 }
+
+# ── Word-at-a-time zero and copy (1.17.1) ───────────
+#
+# The stdlib's memset and memcpy are byte loops (its x86 string instructions
+# went when they broke aarch64's alignment, lib/string.cyr), about 27
+# instructions a byte: one 4 KB memset cost 110,000 — more than the rest of an
+# INSERT. patra clears and copies pages, rows and result buffers, all multiples
+# of 8 bytes at 8-byte-aligned addresses, so it does it 32 bytes at a time here.
+# Any length and any alignment is correct: the tail goes byte by byte, and both
+# of patra's architectures take an unaligned word. The ranges must not overlap.
+# Short byte strings (names, literals) stay on the stdlib's.
+fn _pt_zero(p, n): i64 {
+    var i = 0;
+    var w = n - 31;
+    while (i < w) {
+        store64(p + i, 0);
+        store64(p + i + 8, 0);
+        store64(p + i + 16, 0);
+        store64(p + i + 24, 0);
+        i = i + 32;
+    }
+    w = n - 7;
+    while (i < w) { store64(p + i, 0); i = i + 8; }
+    while (i < n) { store8(p + i, 0); i = i + 1; }
+    return 0;
+}
+
+fn _pt_copy(dst, src, n): i64 {
+    var i = 0;
+    var w = n - 31;
+    while (i < w) {
+        store64(dst + i, load64(src + i));
+        store64(dst + i + 8, load64(src + i + 8));
+        store64(dst + i + 16, load64(src + i + 16));
+        store64(dst + i + 24, load64(src + i + 24));
+        i = i + 32;
+    }
+    w = n - 7;
+    while (i < w) { store64(dst + i, load64(src + i)); i = i + 8; }
+    while (i < n) { store8(dst + i, load8(src + i)); i = i + 1; }
+    return 0;
+}
+
+# A page of zeros, allocated by patra_init and never written again: what
+# page_alloc writes to extend the file.
+var _pt_zero_page = 0;
 
 # ── Allocator serialization (v1.12.0 P2) ───────────
 #
@@ -634,7 +746,7 @@ enum SlabConst { PG_SLAB_MAX = 32; }
 # + sigil could otherwise clobber each other's per-thread state (cyrius issue
 # 2026-07-01-thread-local-slot-namespace). The three SQL-parse slots are defined
 # in src/sql.cyr, the lexer-error slot below, the two page-slab slots here, and
-# (1.16.2) the writer's three per-statement results in btree.cyr / table.cyr.
+# (1.16.2) the writer's per-statement results in btree.cyr / table.cyr.
 # All nine are allocated together, exactly once, by _patra_tls_ensure(). -1 =
 # not yet allocated.  #skip-lint
 var TLS_SLAB_STACK = 0 - 1;
@@ -668,10 +780,12 @@ fn _patra_tls_ensure(): i64 {
         TLS_SLAB_TOP = thread_local_alloc();
         # 1.16.2: the writer's per-statement results (btree.cyr, table.cyr).
         TLS_BTERR = thread_local_alloc();
-        TLS_LASTREF = thread_local_alloc();
         TLS_AFFECTED = thread_local_alloc();
         # 1.17.0: the statement's first failed page write (page.cyr).
         TLS_WFAIL = thread_local_alloc();
+        # 1.17.1: ordered after the slot numbers it publishes, for a loser on a
+        # weakly ordered core.
+        atomic_fence();
         _patra_tls_ready = 1;
     }
     while (_patra_tls_ready == 0) { }   # loser waits for the winner to publish

@@ -117,6 +117,121 @@ rs = patra_query(db, "SELECT * FROM t WHERE id = 2");
 if (rs != 0) { patra_result_free(rs); }
 patra_close(db);
 
+# -- 6. Random damage to a two-level tree, then every statement (1.17.1) --
+#
+# One word of one node of t's index takes a value chosen to hurt: a negative or
+# oversized count, another table's page, the node's own page, a ref to another
+# table's row. Whatever t's statements then answer, the process lives, the other
+# table keeps every row, and the file opens. Before 1.17.1 a negative BT_NKEYS
+# crashed an INSERT, and a child naming another table's data page had DROP free
+# it.
+
+var _seed = 20261210;
+fn _rnd(n) {
+    _seed = (_seed * 1103515245 + 12345) & 0x7FFFFFFF;
+    return (_seed >> 8) % n;
+}
+
+fn _put(dst, w, s) {
+    memcpy(dst + w, s, strlen(s));
+    store8(dst + w + strlen(s), 0);
+    return w + strlen(s);
+}
+
+fn _exec_n(db, a, n, b) {
+    var q[96];
+    var w = _put(&q, 0, a);
+    w = w + fmt_int_buf(n, &q + w);
+    _put(&q, w, b);
+    return patra_exec(db, &q);
+}
+
+fn _int1(db, q) {
+    var r = patra_query(db, q);
+    if (r == 0) { return 0 - 1; }
+    var v = patra_result_get_int(r, 0, 0);
+    patra_result_free(r);
+    return v;
+}
+
+fn _template(out, max) {
+    _cleanup();
+    var d = patra_open(fpath);
+    patra_set_sync_mode(d, PATRA_SYNC_BATCH);
+    patra_exec(d, "CREATE TABLE t (id INT, x INT)");
+    patra_exec(d, "CREATE TABLE o (id INT, x INT)");
+    for (var i = 0; i < 600; i = i + 1) { _exec_n(d, "INSERT INTO t VALUES (", i, ", 1)"); }
+    for (var i = 0; i < 50; i = i + 1) { _exec_n(d, "INSERT INTO o VALUES (", i, ", 2)"); }
+    patra_close(d);
+    return file_read_all(fpath, out, max);
+}
+
+fn _damage(d, b) {
+    var f = _db_fd(d);
+    var h = _db_hdr(d);
+    var o = load64(_tbl_entry(h, 1) + TBL_ROOT);
+    var pg = _root_pg(d);
+    page_read(f, pg, b);
+    if (_rnd(3) != 0) {
+        pg = load64(b + BT_VALS + _rnd(load64(b + BT_NKEYS) + 1) * 8);
+        page_read(f, pg, b);
+    }
+    var at = BT_NKEYS;
+    var k = _rnd(6);
+    if (k == 1) { at = BT_TYPE; }
+    if (k == 2) { at = BT_LEAF; }
+    if (k == 3) { at = BT_KEYS + _rnd(63) * 8; }
+    if (k > 3) { at = BT_VALS + _rnd(64) * 8; }
+    var v = 0 - _rnd(1000000);
+    var c = _rnd(8);
+    if (c == 1) { v = 0 - 0x7FFFFFFFFFFFFFFF; }
+    if (c == 2) { v = 64 + _rnd(1000); }
+    if (c == 3) { v = o; }
+    if (c == 4) { v = pg; }
+    if (c == 5) { v = o * 65536 + _rnd(60); }
+    if (c == 6) { v = _rnd(600); }
+    if (c == 7) { v = 0x7FFFFFFFFFFFFFFF; }
+    store64(b + at, v);
+    page_write(f, pg, b);
+    return 0;
+}
+
+var tpl = fl_alloc(1048576);
+var tlen = _template(tpl, 1048576);
+if (tlen < 100000) { sys_exit(30); }
+var round = 0;
+while (round < 250) {
+    _cleanup();
+    if (file_write_all(fpath, tpl, tlen) != tlen) { sys_exit(31); }
+    db = patra_open(fpath);
+    if (db == 0) { sys_exit(32); }
+    patra_set_sync_mode(db, PATRA_SYNC_BATCH);
+    _damage(db, buf);
+    _exec_n(db, "UPDATE t SET x = 5 WHERE id = ", _rnd(60), "");
+    _exec_n(db, "UPDATE t SET id = 700 WHERE id = ", _rnd(600), "");
+    _exec_n(db, "DELETE FROM t WHERE id = ", _rnd(60), "");
+    _exec_n(db, "DELETE FROM t WHERE id > ", 560, "");
+    for (var i = 0; i < 40; i = i + 1) { _exec_n(db, "INSERT INTO t VALUES (", _rnd(600), ", 3)"); }
+    _exec_n(db, "INSERT OR IGNORE INTO t VALUES (", _rnd(600), ", 4)");
+    _int1(db, "SELECT COUNT(*) FROM t WHERE id > 100 AND id < 140");
+    _int1(db, "SELECT x FROM t ORDER BY id DESC LIMIT 3");
+    patra_exec(db, "VACUUM t");
+    if (_rnd(2) == 0) { patra_exec(db, "CREATE INDEX ON t (id)"); }
+    patra_exec(db, "DROP TABLE t");
+    patra_exec(db, "CREATE TABLE n (id INT, s STR)");
+    for (var i = 0; i < 30; i = i + 1) { _exec_n(db, "INSERT INTO n VALUES (", i, ", 's')"); }
+    if (_int1(db, "SELECT COUNT(*) FROM o") != 50) { sys_exit(33); }
+    if (_int1(db, "SELECT SUM(x) FROM o") != 100) { sys_exit(34); }
+    if (_int1(db, "SELECT SUM(id) FROM o") != 1225) { sys_exit(35); }
+    if (_int1(db, "SELECT COUNT(*) FROM n WHERE id >= 0") != 30) { sys_exit(36); }
+    patra_close(db);
+    db = patra_open(fpath);
+    if (db == 0) { sys_exit(37); }
+    if (_int1(db, "SELECT SUM(id) FROM o") != 1225) { sys_exit(38); }
+    patra_close(db);
+    round = round + 1;
+}
+
 fl_free(buf);
 _cleanup();
 sys_exit(0);

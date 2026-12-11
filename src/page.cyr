@@ -19,7 +19,16 @@ fn page_offset(num): i64 {
 fn page_read(fd, num, buf): i64 {
     if (_pc_get(fd, num, buf) != 0) { return PATRA_OK; }
     if (_pt_seek(fd, page_offset(num)) < 0) { return PATRA_ERR_IO; }
-    if (sys_read(fd, buf, PAGE_SIZE) != PAGE_SIZE) { return PATRA_ERR_IO; }
+    var n = 0;
+    # Through the test-only read seam (file.cyr) when a sweep arms it for pages.
+    if (_pt_read_fail_pages != 0) { n = _pt_read(fd, buf, PAGE_SIZE); }
+    else { n = sys_read(fd, buf, PAGE_SIZE); }
+    # 1.17.1: a failed read and a short one are told apart. Short means the file
+    # ends before this page — a reference to a page that is not there, which no
+    # retry will mend — so it is malformed (PATRA_ERR_PAGE), like one out of
+    # range; a failed read (EIO) says nothing about the page.
+    if (n < 0) { return PATRA_ERR_IO; }
+    if (n != PAGE_SIZE) { return PATRA_ERR_PAGE; }
     _pc_put(fd, num, buf);
     return PATRA_OK;
 }
@@ -87,12 +96,16 @@ fn page_write(fd, num, buf): i64 {
 fn page_alloc(fd, hdr): i64 {
     var fh = load64(hdr + HDR_FREEHEAD);
     if (fh != 0) {
-        var buf = _pt_alloc(PAGE_SIZE);
+        var buf = pg_alloc();
         # 1.16.2: checked. A refused buffer made the read below fail, which was
         # taken for a corrupt free list and dropped it — every page on it leaked.
         if (buf == 0) { return 0; }
         # HDR_FREEHEAD is an on-disk pointer: bounds-check it like any other.
         var rr = page_read_checked(fd, hdr, fh, buf);
+        # 1.17.1: a list that could not be READ is not a corrupt one. The
+        # allocation fails; it dropped the list, leaking every page on it, over
+        # one I/O error.
+        if (rr == PATRA_ERR_IO) { pg_free(buf); return 0; }
         # 1.16.2: and it must be a free page. Every page kind keeps its type in
         # word 0 (FP_TYPE, DP_TYPE, BT_TYPE, BY_TYPE), and only a free page has
         # PAGE_FREE there. A list whose head was overwritten — a failed
@@ -103,37 +116,59 @@ fn page_alloc(fd, hdr): i64 {
         }
         if (rr == PATRA_OK) {
             var next = load64(buf + FP_NEXT);
+            pg_free(buf);
+            # 1.17.1: so is the link it holds. It went into the header as it
+            # was, and an out-of-range one, committed, made patra_hdr_verify
+            # refuse every later statement and the next patra_open. The list
+            # ends at a link that names no other page; what was past it leaks.
+            if (next < 0 || next >= load64(hdr + HDR_PGCOUNT) || next == fh) { next = 0; }
             store64(hdr + HDR_FREEHEAD, next);
-            _pt_free(buf);
             return fh;
         }
-        # The free-list head is out of range, unreadable or not free, so the
-        # list is corrupt. Drop it and extend the file instead of failing the
+        # The free-list head is out of range or not free, so the list is
+        # corrupt. Drop it and extend the file instead of failing the
         # allocation — losing the free list leaks pages, which is far better
         # than returning 0 for a caller to use as a page number.
-        _pt_free(buf);
+        pg_free(buf);
         store64(hdr + HDR_FREEHEAD, 0);
     }
     var num = load64(hdr + HDR_PGCOUNT);
-    var buf = _pt_alloc(PAGE_SIZE);
-    if (buf == 0) { return 0; }      # 1.16.2: checked (it was a memset through 0)
+    if (_pt_zero_page == 0) { return 0; }
     store64(hdr + HDR_PGCOUNT, num + 1);
-    memset(buf, 0, PAGE_SIZE);
     # page_write can now fail (it refuses to modify a page whose WAL
     # before-image is not durable). Undo the extend and report failure rather
     # than handing back a page whose contents were never initialised.
-    if (page_write(fd, num, buf) != PATRA_OK) {
+    # 1.17.1: from the shared page of zeros (file.cyr); it allocated and cleared
+    # a buffer of its own for each page the file grew by.
+    if (page_write(fd, num, _pt_zero_page) != PATRA_OK || _page_count_first(fd, num + 1) != PATRA_OK) {
         store64(hdr + HDR_PGCOUNT, num);
-        _pt_free(buf);
         return 0;
     }
-    _pt_free(buf);
     return num;
+}
+
+# Put the new page count in the file's header before anything names the page it
+# counts (1.17.1), in autocommit. Inside a transaction the WAL undoes the link
+# with everything else.
+#
+# ⚠ The count went out with the statement's header, its last write. A process
+# killed between — an index root already naming its two new halves, a table's
+# last page its next one — left them linked and uncounted, so the next statement
+# to need a page, on any table, was given them: two indexes shared nodes, lookups
+# in one missed half its rows, and DROP TABLE freed the other's. Now a kill leaks
+# the page. (A power loss may still keep the link and lose the count; _dp_owned
+# and _bt_load's owner are for that.)
+fn _page_count_first(fd, n): i64 {
+    if (wal_is_active(fd) != 0) { return PATRA_OK; }
+    var cell = n;
+    if (_pt_seek(fd, HDR_PGCOUNT) < 0) { return PATRA_ERR_IO; }
+    if (sys_write(fd, &cell, 8) != 8) { return PATRA_ERR_IO; }
+    return PATRA_OK;
 }
 
 # Free a page (add to free list)
 fn page_free(fd, hdr, num): i64 {
-    var buf = _pt_alloc(PAGE_SIZE);
+    var buf = pg_alloc();
     # 1.16.2: a refused buffer falls back to the reserved page (see
     # _pt_spare_free in file.cyr), so a free cannot fail for want of memory.
     if (buf == 0) {
@@ -144,7 +179,7 @@ fn page_free(fd, hdr, num): i64 {
         return sr;
     }
     var r = page_free_buf(fd, hdr, num, buf);
-    _pt_free(buf);
+    pg_free(buf);
     return r;
 }
 
@@ -152,7 +187,7 @@ fn page_free(fd, hdr, num): i64 {
 # overwrites: for a failure path that must give pages back when no allocation
 # can be had (_bytes_write_chain's cleanup).
 fn page_free_buf(fd, hdr, num, buf): i64 {
-    memset(buf, 0, PAGE_SIZE);
+    _pt_zero(buf, PAGE_SIZE);
     store64(buf + FP_TYPE, PAGE_FREE);
     store64(buf + FP_NEXT, load64(hdr + HDR_FREEHEAD));
     # 1.14.0: honour page_write. Its return was discarded, so when the write
@@ -168,8 +203,9 @@ fn page_free_buf(fd, hdr, num, buf): i64 {
     return PATRA_OK;
 }
 
-# Initialize buffer as empty data page
+# Initialize buffer as empty data page (its owner not recorded: table.cyr
+# _dp_stamp does that)
 fn page_init_data(buf): i64 {
-    memset(buf, 0, PAGE_SIZE);
+    _pt_zero(buf, PAGE_SIZE);
     store64(buf + DP_TYPE, PAGE_DATA);
 }

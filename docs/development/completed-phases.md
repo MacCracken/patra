@@ -1,6 +1,6 @@
 # Patra Completed Phases
 
-> **Last refreshed**: 2026-12-07 (at v1.17.0 cut; v1.13.9–1.16.6 still unrecorded here)
+> **Last refreshed**: 2026-12-11 (at v1.17.1 cut; v1.13.9–1.16.6 still unrecorded here)
 >
 > Narrative summary of shipped milestones and rejected design directions. For the authoritative per-version diff, see [`../../CHANGELOG.md`](../../CHANGELOG.md). Live state lives in [`state.md`](state.md); forward-looking items in [`roadmap.md`](roadmap.md).
 
@@ -37,6 +37,17 @@
 - **v1.13.9 – v1.16.6**: not yet written up here — see the CHANGELOG and `state.md`'s release table (doc-health *In-flight*).
 
 - **v1.17.0**: **every open consumer issue closed**, on the cyrius 6.7.18 pin. Seven filings — sit 1.12.2 (descriptors not close-on-exec; the WAL path leaked per open), majra 2.12.3 (a failed before-image read logged as zeros), agnostic (files created `0644`; an INSERT whose page write failed reporting success; an over-length STR literal clamped; a newest-rows listing reading every row). The last needed a feature: **named indexes** (`CREATE INDEX name ON t (col)`, up to seven beside the table's primary, whose unnamed form keeps its meaning because sit's OR IGNORE dedup depends on it — [ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)) and an **ordered index walk** for `ORDER BY … LIMIT` (306× fewer instructions on agnostic's shape); a file with a named index is header version 2. The page-write filing's "check its other callers" became a sweep: a write-failure seam over every statement found about twenty discarded results and the damage behind several (chains freed before the write that stopped naming them, splits truncating before writing, ALTER's last write leaving a table in a layout its schema did not describe); with only `tbl_insert` fixed 1,727 forked children failed, after the fixes none. **2,075 → 2,224 tests**, 43 → 46 benchmarks.
+
+- **v1.17.1**: **a P(-1) sweep of the whole library.** Every module read line by line, each suspicion reproduced on
+  1.17.0 before it was fixed. The worst of what it found answered `PATRA_OK`: an `INSERT` after a `ROLLBACK` written
+  to a page that was no longer the table's; a `COMMIT` the next statement undid; `DELETE FROM t WEHRE …` emptying the
+  table; `DROP COLUMN` leaving the `AUTOINCREMENT` marker on a neighbour; an `ALTER` that failed part-way losing rows.
+  Three ideas carry the fixes: a page says whose it is ([ADR-0007](../adr/0007-data-page-owner.md)); a change of
+  structure is built beside the old one and switched with one write (a B-tree split, an ALTER); and an autocommit
+  statement writes in an order that a kill at any point leaves readable ([note 006](../architecture/006-data-page-chains.md)).
+  `UPDATE` and `DELETE` use the indexes and a transaction no longer syncs for the pages it adds (sit's two requests);
+  most operations cost a fifth of what they did, from patra's own word-at-a-time clear and copy. Two sweeps joined the
+  allocation and write ones: every page read failed in turn, and the process killed before every page write.
 
 ## Audit slate — closed
 

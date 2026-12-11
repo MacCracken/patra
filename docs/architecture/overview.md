@@ -6,46 +6,73 @@
 .patra file layout:
 
 Offset    Size     Content
-0         4        Magic: "PTRA"
-4         4        Version: 1, or 2 once a table has a named index (v1.17.0)
-8         8        Page count
-16        8        Free list head (page number, 0 = none)
-24        8        Table count
-32        32       Reserved
-64        4032     Table directory (up to 63 tables × 64 bytes each)
-4096      4096     Page 1 (data or B-tree node)
-8192      4096     Page 2
-...
+0         4096     Header page
+  0         4        Magic: "PTRA"
+  4         4        Version: 1, or 2 once a table has a named index (v1.17.0)
+  8         8        Page count (page numbers run from 1)
+  16        8        Free list head (page number, 0 = none)
+  24        8        Table count
+  32        8        Commit generation, bumped by every committed change (v1.12.0)
+  40        8        Database id, random, binds a WAL to its database (v1.13.8)
+  48        16       Reserved
+  64        4032     Table directory (up to 63 tables × 64 bytes each)
+4096      4096     Not used (page number 0)
+8192      4096     Page 1
+12288     4096     Page 2 ...
 ```
+
+Page `n` is at byte `4096 + n * 4096` (`page_offset`). A directory entry is the
+table's name (32 bytes), column count, data root page, row count and schema page.
 
 ## Page Layout
 
-Each page is 4KB (4096 bytes):
+Each page is 4KB (4096 bytes). Every kind but the schema page starts with its
+type, and fields are 8 bytes unless noted:
 
 ```
-B-tree node page:
-  [0-1]    Page type (1=leaf, 2=internal)
-  [2-3]    Key count
-  [4-7]    Parent page number
-  [8+]     Keys and child pointers (internal) or keys and row data (leaf)
+Free page (type 0):
+  [0]      Type
+  [8]      Next free page (0 = end)
 
-Data page (JSON Lines mode):
-  [0-1]    Page type (3=jsonl)
-  [2-3]    Entry count
-  [4+]     Newline-delimited JSON entries
+Data page (type 1), src/table.cyr:
+  [0-3]    Type
+  [4-7]    Owner: the table's schema page, 0 = not recorded (v1.17.1, ADR-0007)
+  [8]      Row count
+  [16]     Next data page of the table (0 = end; architecture note 006)
+  [24+]    Rows, fixed width, packed
 
-Bytes chain page (PAGE_BYTES = 4):
-  [0-7]    Page type
-  [8-15]   Payload length in *this* page (BY_DATA_MAX = 4072 max)
-  [16-23]  Next chain page (0 = end)
+Schema page:
+  [0]      Column count
+  [8+]     Columns, 40 bytes each: name (32), type (8)
+  [3592+]  Named indexes: count, then 48-byte entries (v1.17.0)
+  [4072]   AUTOINCREMENT column + 1 (0 = none)
+  [4080]   Primary index: column (-1 = none), then its root page at 4088
+
+B-tree node (type 3), src/btree.cyr:
+  [0-3]    Type
+  [4-7]    Owner: the root page of its tree, 0 = not recorded (v1.17.1, ADR-0007)
+  [8]      1 = leaf, 0 = internal
+  [16]     Key count (63 at most)
+  [24]     Keys, in order
+  [528]    Leaf: one row ref (page * 65536 + slot) per key, -1 = deleted
+           Internal: key count + 1 child pages
+
+Bytes chain page (type 4), src/bytes.cyr:
+  [0]      Type
+  [8]      Payload length in *this* page (4072 max)
+  [16]     Next chain page (0 = end)
   [24+]    Payload bytes
 ```
 
-**Page-slab allocator (v1.8.2).** The ~45 hot sites that need a scratch 4 KB
-page buffer draw from a LIFO slab of pre-allocated `PAGE_SIZE` buffers
-(`pg_alloc` / `pg_free` in `file.cyr`, cap `PG_SLAB_MAX = 32`, freelist
-fallback) instead of `fl_alloc(PAGE_SIZE)` per call. 256-byte STR slot
-comparisons go through a word-at-a-time `_memeq256` (32 × 8-byte loads).
+JSON Lines files are not `.patra` files: plain text, one object a line
+(`src/jsonl.cyr`).
+
+**Page-slab allocator (v1.8.2).** Scratch 4 KB page buffers come from a
+per-thread LIFO slab (`pg_alloc` / `pg_free` in `file.cyr`, cap
+`PG_SLAB_MAX = 32`, freelist fallback) instead of `fl_alloc(PAGE_SIZE)` per call.
+They are **not cleared**. Pages, rows and result buffers are cleared and copied a
+word at a time (`_pt_zero` / `_pt_copy`, v1.17.1): the stdlib's `memset` and
+`memcpy` go byte by byte.
 
 ## BYTES columns
 
@@ -93,20 +120,28 @@ indexable. Mirrors SQLite's TEXT vs BLOB. Chain cleanup for both is gated by
 One INT column per table may be `AUTOINCREMENT`, recorded as the additive
 `SCH_AUTOINC_COL` schema marker (no format break). An INSERT that omits the
 column (column-list) or supplies `0` (positional) gets `max + 1` (1 for an empty
-table) via `_max_int_col`; an explicit non-zero value is honored. Deleting the
-highest row lets its id be reused (derive-from-MAX semantics). Composes with
-`OR IGNORE` (an auto id never collides, so OR IGNORE only dedups on an explicit
-id). The assigned id is readable afterward via `patra_last_insert_id` (see Write
-readback).
+table) via `_autoinc_next`, which takes the maximum from the column's index and
+scans only without one (v1.17.1); an explicit non-zero value is honored. Past the
+largest i64 the INSERT is `PATRA_ERR_FULL`. Deleting the highest row lets its id
+be reused (derive-from-MAX semantics). Composes with `OR IGNORE` (an auto id
+never collides, so OR IGNORE only dedups on an explicit id). The assigned id is
+readable afterward via `patra_last_insert_id` (see Write readback).
 
 ## B-tree
 
-Order-64 B-tree. Each node fits in one 4KB page. Keys are i64. Values are row offsets.
+Order-64 B+ tree. Each node fits in one 4KB page. Keys are i64; a leaf's values
+are row refs, `page * 65536 + slot`. Every node is read through `_bt_load`, which
+checks its type and key count.
 
-- Insert: walk tree, split full nodes on the way down
-- Search: binary search within node, follow child pointer
-- Range scan: find start key, iterate leaves
-- Delete: mark as deleted, compact on page full
+- Insert: descend, recording the path; a full leaf splits, and full ancestors
+  with it. Every page the split needs is reserved before its first write.
+- A split is one write to the tree (v1.17.1): both halves go to new pages, and the
+  write that puts them in their parent is the last. The root keeps its page for
+  the life of the index, so the schema page is never rewritten for it.
+- Search: binary search in a node, then every child that can hold the key —
+  duplicates can span a split.
+- Delete: the entry's ref becomes -1 (a tombstone); `VACUUM` removes them. Nodes
+  are never merged.
 
 **STR-keyed indexes (v1.7.1).** The B-tree is i64-keyed, but STR columns are
 indexable too: the 256-byte STR slot is hashed to an i64 with **djb2-64** and
@@ -130,27 +165,36 @@ entry with root 0 is one an ALTER could not rebuild: kept, unused, rebuilt by
 `CREATE INDEX` of its name. A file in which any table has a named index is
 header version 2, which patra before 1.17.0 refuses.
 
+**Which statements use an index.** `_idx_plan` (lib.cyr) looks for an indexed
+column the WHERE compares — an equality before a bound, and the next index when
+one declines (v1.17.1) — and collects its refs, declining at 1,024 or when 128 or
+more cover half the table. An `OR` qualifies when every side is an equality on an
+indexed column. `SELECT` has used it since 0.3.0; the aggregates, `UPDATE` and
+`DELETE` since v1.17.1. `UPDATE` and `DELETE` then visit only the pages those refs
+name, once each page is shown to be the table's own
+([ADR-0007](../adr/0007-data-page-owner.md), [note 006](006-data-page-chains.md)).
+Every candidate row is still tested against the whole WHERE.
+
 **Ordered index walk (v1.17.0).** `ORDER BY c … LIMIT n`, `c` an indexed INT
 column, walks `c`'s index in the ORDER BY's direction, evaluating the WHERE on
 each row, and stops once `n` rows matched and the key moved past the last
 match's (ties at the limit are kept, so the sort and LIMIT after it are exact).
-It is planned only when the equality / range lookup declines (`_idx_plan`: no
-indexed condition, 1,024 refs or more, or 128 or more covering half the table),
-and gives up — the query scans — after reading half the pages a scan would plus
-32 (`_ord_plan`, lib.cyr).
+It is planned only when the lookup above declines, and gives up — the query
+scans — after reading half the pages a scan would plus 32, or on an entry that
+does not agree with its row (`_ow_run`, lib.cyr).
 
 ## SQL Pipeline
 
 ```
 SQL string
-  → tokenize (sql.cyr)
-    → parse statement (sql.cyr)
-      → CREATE [INDEX] → create table / index in directory
-      → INSERT [OR IGNORE] → encode row (positional or column-list), insert into B-tree
-      → SELECT → [B-tree or scan] evaluate WHERE → aggregates (COUNT/SUM/MIN/MAX) → ORDER BY → LIMIT → project cols
-      → UPDATE → find rows, modify in place
-      → DELETE → find rows, mark deleted, compact
-      → ALTER / DROP TABLE / VACUUM → directory + page maintenance
+  → tokenize, parse (sql.cyr); anything after the statement's end is an error
+    → CREATE / ALTER / DROP TABLE, CREATE INDEX, VACUUM → directory and schema
+    → INSERT [OR IGNORE] → build the row → id → conflict probe → TEXT chains
+                           → last data page → every index   (_row_insert)
+    → SELECT → [index refs | ordered walk | scan], WHERE per row
+               → ORDER BY → LIMIT → columns → TEXT / BYTES payloads (_query_rows)
+               or an aggregate (_query_agg)
+    → UPDATE / DELETE → [pages an index names | scan], WHERE per row
 ```
 
 **Prepared statements + bind parameters (v1.8.2 / v1.10.3).** `patra_prepare`
@@ -160,40 +204,32 @@ that `patra_bind_int` / `patra_bind_text` fill via `_apply_binds` before exec �
 bound values are written / compared as bytes and **never reparsed as SQL**, so
 quotes and other metacharacters can't escape (the safe path for free text).
 Direct `patra_exec` / `patra_query` reject a statement containing `?`
-(`PATRA_ERR_PARAM`), and `patra_bind_text` a negative length (`PATRA_ERR_PARAM`,
-nothing stored: the placeholder keeps what it held, v1.16.6). The parse/exec
-scratch (`_sql_toks`, `_sql_pr`) is process-global — see Concurrency.
+(`PATRA_ERR_PARAM`), and `patra_bind_text` a negative length, or a length with no
+address (`PATRA_ERR_PARAM`, nothing stored: the placeholder keeps what it held). A
+statement holds at most 32 placeholders.
 
 ## Concurrency
 
-Two independent layers — cross-process (flock) and in-process (mutex).
+The model is [ADR-0002](../adr/0002-connection-per-thread-concurrency.md): **one
+handle per thread**, and the file's lock arbitrates between handles, whether in
+one process or several.
 
-**Cross-process — advisory file locking via `flock` syscall:**
+- **Across handles and processes: `flock`.** A statement takes `LOCK_SH` to read
+  or `LOCK_EX` to write and releases it at its end; a transaction holds `LOCK_EX`
+  from `patra_begin` to commit or rollback. Many readers, one writer. A statement
+  that cannot have its lock fails (v1.17.1; on agnos it goes ahead).
+  [Note 002](002-flock-non-counted.md).
+- **Across threads: per-thread scratch and one writer mutex.** The token array,
+  parse buffer and page slab are in thread-local slots
+  ([note 001](001-thread-local-scratch.md)), so `SELECT`s run in parallel.
+  Autocommit writes hold a process-wide mutex; statements inside a transaction do
+  not ([ADR-0005](../adr/0005-writer-state-per-call-or-thread.md)), which is why a
+  writer's working state is per call or per thread.
+- **A handle must not be shared between threads**: its header buffer and file
+  offset are not protected. An explicit `patra_begin … patra_commit` belongs to
+  one thread.
 
-```
-patra_open:   open file + flock(LOCK_EX) for writes, flock(LOCK_SH) for reads
-patra_close:  flock(LOCK_UN) + close
-```
-
-Multiple readers, single writer. Standard POSIX advisory locking semantics.
-
-**In-process — thread safety (v1.11.0).** A db handle is safe to share across
-threads. The SQL parse/exec scratch (`_sql_toks`, `_sql_pr` in `sql.cyr`) is
-**process-global** — shared across *all* handles — so two threads parsing at
-once would clobber each other even on different databases. A process-global
-mutex `_patra_mtx` — from the stdlib's portable `lib/sync.cyr` (Linux futex /
-Windows `SRWLOCK` / macOS spinlock; allocated in `patra_init` via `mutex_new`,
-adopted in v1.11.4 in place of patra's hand-rolled inline futex) — serializes
-every self-contained statement op: `patra_exec` / `patra_query` / `patra_prepare` /
-`patra_exec_prepared` / `patra_query_prepared` / `patra_insert_row`. The lock is
-process-global (not per-DB) *because* the racing scratch is — a per-DB lock
-would leave a two-handle race. Hold time is the whole tokenize+parse+exec, so
-concurrent ops are memory-safe and serializable (the P1 bar; reader/writer
-parallelism is the open P2). **Caveat:** per-call locking does **not** make an
-explicit `patra_begin … patra_commit` span atomic across *threads* — the
-statement mutex is per-call, so keep a transaction on one thread or serialize the
-span yourself. Across *processes* the span **is** now protected: v1.13.3 made
-statements defer to the transaction's `flock` (see below). Result-set accessors touch only caller-owned memory (no lock).
+Result-set accessors touch only memory the caller owns.
 
 ## Durability (sync modes, v1.8.0)
 
@@ -206,7 +242,8 @@ Two per-handle modes via `patra_set_sync_mode`:
   `patra_flush`, or on `patra_close`. ~64× faster on real-disk insert loops.
 
 Explicit `patra_begin … patra_commit` always fsyncs at commit regardless of
-mode. Tracked on the handle via `DB_SYNC_MODE` / `DB_BATCH_PENDING`.
+mode: the database once, and the WAL once for each page the transaction changes
+that was in the file before it (pages it adds need no before-image, v1.17.1). Tracked on the handle via `DB_SYNC_MODE` / `DB_BATCH_PENDING`.
 
 ## Write readback (v1.11.3)
 
@@ -214,8 +251,8 @@ The handle records the outcome of the last write for `sqlite3`-style readback:
 `DB_LAST_ID` (`patra_last_insert_id` — AUTOINCREMENT id of the last successful
 INSERT) and `DB_ROWS_AFFECTED` (`patra_rows_affected` — rows matched by the last
 INSERT / UPDATE / DELETE). Captured at the `_exec_insert` / `_exec_update` /
-`_exec_delete` choke points; UPDATE/DELETE counts flow up from `table.cyr` via
-the `_tbl_rows_affected` global.
+`_exec_delete` choke points; UPDATE/DELETE counts flow up from `table.cyr` in a
+per-thread slot (`TLS_AFFECTED`).
 
 
 ## The 1.13.x repair arc (v1.13.2 – v1.13.8)
@@ -255,9 +292,10 @@ assigned on first open) is carried in the WAL header — **format v4**,
 header, so an orphaned `.wal` was replayed into whatever file later took that
 path. v2/v3 carry no id and replay best-effort with a page-existence check.
 
-**The `.patra` file is untrusted input (v1.13.5).** `BT_NKEYS` is clamped at all
-ten read sites (four *mutation* paths were unclamped while every reader
-clamped); row refs resolve through `page_read_checked` + `_bt_row_ptr`, which
+**The `.patra` file is untrusted input (v1.13.5).** A B-tree node is used only if
+its type and key count are ones a node can have (`_bt_load`, v1.17.1; the count
+was clamped from above at ten sites, and a negative one was written through); row
+refs resolve through `page_read_checked` + `_bt_row_ptr`, which
 validates the slot against a clamped `DP_NROWS`; `tbl_scan_where` takes a row
 capacity so the result buffer's size and its fill agree.
 

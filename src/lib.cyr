@@ -189,6 +189,12 @@ fn patra_init(): i64 {
     if (_pt_spare_free == 0) { _pt_spare_free = alloc(PAGE_SIZE); }
     if (_pt_spare_scratch == 0) { _pt_spare_scratch = alloc(PAGE_SIZE); }
     if (_bt_spare == 0) { _bt_spare = alloc(PAGE_SIZE * BT_MAX_DEPTH); }
+    # 1.17.1: the page of zeros page_alloc extends the file with.
+    if (_pt_zero_page == 0) {
+        var zp = alloc(PAGE_SIZE);
+        if (zp != 0) { _pt_zero(zp, PAGE_SIZE); }
+        _pt_zero_page = zp;
+    }
 
     # A missing mutex is a fault at its first lock (`_pc_mtx`) or a statement
     # path that silently runs unlocked (`_patra_mtx`, `_pt_alloc_mtx`).
@@ -200,6 +206,7 @@ fn patra_init(): i64 {
     if (_pt_spare_free == 0) { ok = 0; }
     if (_pt_spare_scratch == 0) { ok = 0; }
     if (_bt_spare == 0) { ok = 0; }
+    if (_pt_zero_page == 0) { ok = 0; }
     if (ok == 0) {
         _pt_err("patra: patra_init failed: allocation refused");
         return PATRA_ERR_IO;
@@ -312,42 +319,41 @@ fn patra_open(path): i64 {
         _pt_err("patra: patra_init() has not run");
         return 0;
     }
-    var fd = _pt_file_open(path);
-    if (fd < 0) {
-        fd = _pt_file_create(path);
-        if (fd < 0) {
-            _pt_err("patra: cannot open or create file");
-            return 0;
-        }
-    } else {
-        var tmp = pg_alloc();
-        if (tmp == 0) {                         # 1.16.2: checked
-            sys_close(fd);
-            _pt_err("patra: out of memory");
-            return 0;
-        }
-        var ok = patra_hdr_read(fd, tmp);
-        if (ok != PATRA_OK) {
-            pg_free(tmp);
-            sys_close(fd);
-            _pt_err("patra: cannot read header");
-            return 0;
-        }
-        # 1.16.2: only a wrong magic or version refuses the open here. Any other
-        # failure may be a header a crashed writer left, which WAL recovery
-        # below restores, or a torn read of one another process is writing —
-        # this read holds no lock, and every header write carries the same
-        # magic, so a torn read cannot fake that one. The verdict on the rest
-        # waits for the locked re-read after recovery, or, when that lock is
-        # contended, for the first statement, which verifies under its own.
-        if (patra_hdr_verify(tmp) == PATRA_ERR_MAGIC) {
-            pg_free(tmp);
-            sys_close(fd);
-            _pt_err("patra: invalid magic");
-            return 0;
-        }
-        pg_free(tmp);
+    if (path == 0) {                            # 1.17.1: it was strlen(0)
+        _pt_err("patra: cannot open or create file");
+        return 0;
     }
+    var fd = _pt_file_open_or_create(path);
+    if (fd < 0) {
+        _pt_err("patra: cannot open or create file");
+        return 0;
+    }
+    var tmp = pg_alloc();
+    if (tmp == 0) {                             # 1.16.2: checked
+        sys_close(fd);
+        _pt_err("patra: out of memory");
+        return 0;
+    }
+    if (patra_hdr_read(fd, tmp) != PATRA_OK) {
+        pg_free(tmp);
+        sys_close(fd);
+        _pt_err("patra: cannot read header");
+        return 0;
+    }
+    # 1.16.2: only a wrong magic or version refuses the open here. Any other
+    # failure may be a header a crashed writer left, which WAL recovery below
+    # restores, or a torn read of one another process is writing — this read
+    # holds no lock, and every header write carries the same magic, so a torn
+    # read cannot fake that one. The verdict on the rest waits for the locked
+    # re-read after recovery, or, when that lock is contended, for the first
+    # statement, which verifies under its own.
+    if (patra_hdr_verify(tmp) == PATRA_ERR_MAGIC) {
+        pg_free(tmp);
+        sys_close(fd);
+        _pt_err("patra: invalid magic");
+        return 0;
+    }
+    pg_free(tmp);
 
     # Build WAL path.
     # 1.17.0: from patra's allocator, freed by patra_close and by every failure
@@ -453,7 +459,7 @@ fn patra_open(path): i64 {
     # Unlocked: a writer in another process may be mid-write, so this read's
     # verification status is not grounds to refuse the open. Every statement
     # re-reads and verifies the header under its lock (_db_lock_ex / _sh).
-    _pc_refresh(fd, hdr);
+    if (_pc_refresh(fd, hdr) == PATRA_ERR_IO) { _pt_zero(hdr, PAGE_SIZE); }
     store64(db + DB_FD, fd);
     store64(db + DB_HDR, hdr);
     store64(db + DB_PATH, wpath);
@@ -476,7 +482,7 @@ fn patra_open(path): i64 {
     # not leave OTHER handles holding pages it is about to overwrite. _pc_evict
     # fails open for exactly that reason; flushing here as well means the
     # window between this open and its first write is clean too.
-    if (pc_register(fd, load64(hdr + HDR_DBID)) == 0) {
+    if (pc_register(fd, load64(hdr + HDR_DBID), wpath) == 0) {
         if (patra_cache_enabled() != 0) {
             _pt_err("patra: page-cache identity unavailable for this handle; cache flushed");
             _pc_flush();
@@ -546,14 +552,14 @@ fn _db_hdr(db): i64 { return load64(db + DB_HDR); }
 # patra_hdr_verify's code for a header that fails verification. Both used to go
 # unreported: patra_hdr_verify ran only in patra_open, so a table count or
 # directory written after the open (another process, corruption) reached
-# tbl_find, tbl_drop and the schema reads as it was, and a short read left part
+# tbl_find, DROP TABLE and the schema reads as it was, and a short read left part
 # of the previous header in the buffer. The statement-entry helpers below act
 # on the status only after WAL recovery, which may repair the header.
 fn _pc_refresh(fd, hdr): i64 {
     if (patra_hdr_read(fd, hdr) != PATRA_OK) { return PATRA_ERR_IO; }
     var v = patra_hdr_verify(hdr);
     if (v != PATRA_OK) { return v; }
-    _pc_check(load64(hdr + HDR_COMMITGEN));
+    _pc_check(fd, load64(hdr + HDR_COMMITGEN));
     return PATRA_OK;
 }
 
@@ -646,7 +652,7 @@ fn _db_hdr_commit(db, fd, hdr): i64 {
     # needlessly flush — only a cross-process bump trips _pc_check's != flush.
     var _cg = load64(hdr + HDR_COMMITGEN) + 1;
     store64(hdr + HDR_COMMITGEN, _cg);
-    _pc_set_gen(_cg);
+    _pc_set_gen(fd, _cg);
     # Carry the per-handle tail-page cache forward across THIS handle's own
     # commit. tbl_insert stamps DB_LP_GEN at the pre-commit gen (_cg - 1); we
     # advance it to _cg so a subsequent insert on the same handle still hits the
@@ -762,45 +768,58 @@ fn _exec_create(db): i64 {
 
 # ── Exec: INSERT ────────────────────
 
-# Largest i64 in column `col` across all of table `entry`'s data pages, or 0 if
-# empty. Drives AUTOINCREMENT (next id = max + 1). O(n) scan; the auto column is
-# the indexed first INT, so a btree-rightmost walk could make this O(log n) later
-# if an insert-rate-bound consumer asks. 1.16.2: `okp` is set to 0 when its
-# page buffer is refused (the result is then meaningless), else left alone.
-fn _max_int_col(fd, entry, schema, ncols, col, okp): i64 {
-    var row_sz = row_compute_size(schema, ncols);
+# The next id for AUTOINCREMENT column `col` at `out`: the largest it holds (0
+# for an empty table) plus 1. PATRA_OK, or PATRA_ERR_FULL when that is past the
+# largest i64 (1.17.1 — it wrapped, and the row was stored under the most
+# negative one), or the error that kept the table from being read.
+#
+# 1.17.1: from the column's index when it has one, as it does unless dropped:
+# the last live entry, two or three page reads. It read every row of the table
+# for each INSERT. The scan stays for a column without an index, and for an
+# index that does not answer (_ow_run).
+fn _autoinc_next(fd, hdr, entry, schema, ncols, rsz, col, out): i64 {
     var coff = row_field_offset(schema, ncols, col);
     var mx = 0;
-    var cur = load64(entry + TBL_ROOT);
-    var buf = pg_alloc();
-    if (buf == 0) { store64(okp, 0); return 0; }
-    # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-    # statement with its flock held. See tbl_drop in table.cyr. This helper is
-    # not handed the header, so the bound is the largest page number the format
-    # admits rather than the file's own page count — looser, still finite.
-    var hops = 0;
-    var maxhops = MAX_CHAIN_PAGES;
-    while (cur != 0) {
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        var nr = _dp_nrows_clamped(buf, row_sz);
-        for (var ri = 0; ri < nr; ri = ri + 1) {
-            var v = row_read_int(buf + DP_DATA + ri * row_sz, coff);
-            if (v > mx) { mx = v; }
+    var known = 0;
+    var nslots = _ix_slots(schema);
+    for (var k = 0; k < nslots; k = k + 1) {
+        if (known == 0) {
+            if (_ix_col(schema, ncols, k) == col) {
+                var ctx[136];                # OwOff (OW_SZ)
+                var n = _ow_run(fd, hdr, &ctx, load64(_ix_root_at(schema, k)), schema, ncols, rsz,
+                  load64(entry + TBL_SCHEMA), coff, 0, 1, 1, 64);
+                if (n > 0) { known = 1; mx = load64(&ctx + OW_LASTK); }
+                if (n == 0) { if (load64(entry + TBL_NROWS) == 0) { known = 1; } }
+                if (n >= 0) { _pt_free(load64(&ctx + OW_REFS)); }
+            }
         }
-        cur = load64(buf + DP_NEXT);
     }
-    pg_free(buf);
-    return mx;
+    if (known == 0) {
+        var buf = pg_alloc();
+        if (buf == 0) { return PATRA_ERR_IO; }
+        var w[96];                           # DW_SZ
+        _dp_walk_tbl(&w, entry, rsz);
+        while (_dp_step(fd, hdr, &w, buf) != 0) {
+            var nr = _dp_nrows_clamped(buf, rsz);
+            for (var ri = 0; ri < nr; ri = ri + 1) {
+                var v = row_read_int(buf + DP_DATA + ri * rsz, coff);
+                if (v > mx) { mx = v; }
+            }
+        }
+        pg_free(buf);
+        if (load64(&w + DW_ERR) != 0) { return load64(&w + DW_ERR); }
+    }
+    if (mx < 0) { mx = 0; }
+    if (mx == 0x7FFFFFFFFFFFFFFF) { return PATRA_ERR_FULL; }
+    store64(out, mx + 1);
+    return PATRA_OK;
 }
 
 # Collect EVERY index ref for `key`, growing the buffer until the B-tree walk
-# is no longer truncated. Returns the buffer (caller frees with _pt_free) and
-# writes the ref count into the caller-owned cell `n_out`. Returns 0 on
-# failure, with n_out set to -1 when the failure is "the key has more refs than
-# IDX_PROBE_MAX" — i.e. the probe cannot decide — and 0 when it is an
-# allocation failure.
+# is no longer truncated. Returns the buffer (caller frees with _pt_free) with
+# the ref count at `n_out`, or 0 when it cannot: the key has more refs than
+# IDX_PROBE_MAX, memory was refused, or the index could not be read. Either way
+# the probe cannot decide.
 #
 # 1.14.0. Every INSERT OR IGNORE probe used a fixed 256-ref buffer and read the
 # count without asking whether the walk had stopped early, so a key with more
@@ -811,30 +830,183 @@ fn _max_int_col(fd, entry, schema, ncols, col, okp): i64 {
 # guarantee the statement exists to provide.
 fn _idx_probe_refs(fd, hdr, root, key, n_out): i64 {
     store64(n_out, 0);
-    var tf = _pt_alloc(8);
-    if (tf == 0) { return 0; }
+    var tf = 0;
     var cap = 256;
     var buf = 0;
     var n = 0;
     var done = 0;
     while (done == 0) {
-        if (buf != 0) { _pt_free(buf); buf = 0; }
         buf = _pt_alloc(cap * 8);
-        if (buf == 0) { _pt_free(tf); return 0; }
-        n = btree_search_t(fd, hdr, root, key, buf, cap, tf);
-        if (load64(tf) == 0) { done = 1; }
-        elif (cap >= IDX_PROBE_MAX) { done = 1; }
-        else { cap = cap * 2; }
+        if (buf == 0) { return 0; }
+        n = btree_search_t(fd, hdr, root, key, buf, cap, &tf);
+        if (tf == 0) { done = 1; }
+        else {
+            _pt_free(buf);
+            if (cap >= IDX_PROBE_MAX) { return 0; }
+            if (n < 0) { return 0; }
+            cap = cap * 2;
+        }
     }
-    if (load64(tf) != 0) {
-        _pt_free(tf);
-        _pt_free(buf);
-        store64(n_out, 0 - 1);
-        return 0;
-    }
-    _pt_free(tf);
     store64(n_out, n);
     return buf;
+}
+
+# INSERT OR IGNORE: is there already a row with `row`'s value in the primary
+# index's column? 1 yes, 0 no (or no such index: nothing to conflict with), -1
+# when it cannot be decided — the statement must then refuse, since inserting
+# could duplicate a row and claiming a conflict could drop one.
+#
+# The index gives candidates and each one's row is read and compared: a STR key
+# is a hash. 1.17.1: for INT too, whose entries were taken at their word, and an
+# entry that does not agree with its row (_plan_stale) sends the probe through
+# the table itself: it is no reason to turn a row away, nor to let one in.
+fn _row_conflict(fd, hdr, entry, schema, ncols, row, rsz): i64 {
+    var ic = _ix_col(schema, ncols, 0);
+    if (ic < 0) { return 0; }
+    var coff = row_field_offset(schema, ncols, ic);
+    var isint = 0;
+    if (load64(schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CTYPE) == COL_INT) { isint = 1; }
+    var key = _idx_key_from_row(schema, ncols, ic, row);
+    var buf = pg_alloc();
+    if (buf == 0) { return 0 - 1; }
+    var n = 0;
+    var refs = _idx_probe_refs(fd, hdr, load64(schema + SCH_IDX_ROOT), key, &n);
+    if (refs == 0) { pg_free(buf); return 0 - 1; }
+    var owner = load64(entry + TBL_SCHEMA);
+    var hit = 0;
+    var stale = 0;
+    var lpg = 0 - 1;
+    for (var i = 0; i < n; i = i + 1) {
+        var ref = load64(refs + i * 8);
+        if (hit == 0 && stale == 0 && ref != (0 - 1)) {              # -1: a tombstone
+            var pg = _bt_ref_pg(ref);
+            if (pg != lpg) {
+                var r = page_read_checked(fd, hdr, pg, buf);
+                if (r == PATRA_ERR_IO) { hit = 0 - 1; }
+                elif (r != PATRA_OK) { stale = 1; }
+                elif (_dp_owned(buf, owner) == 0) { stale = 1; }
+                lpg = pg;
+            }
+            if (hit == 0 && stale == 0) {
+                var rp = _bt_row_ptr(buf, _bt_ref_slot(ref), rsz);
+                if (rp == 0) { stale = 1; }
+                elif (_col_same(rp + coff, row + coff, isint) != 0) { hit = 1; }
+                elif (isint != 0) { stale = 1; }
+                elif (_str_hash64(rp + coff, COL_STR_SZ) != key) { stale = 1; }
+            }
+        }
+    }
+    _pt_free(refs);
+    if (hit == 0 && stale != 0) {
+        var w[96];                           # DW_SZ
+        _dp_walk_tbl(&w, entry, rsz);
+        while (hit == 0 && _dp_step(fd, hdr, &w, buf) != 0) {
+            var nr = _dp_nrows_clamped(buf, rsz);
+            for (var ri = 0; ri < nr; ri = ri + 1) {
+                if (_col_same(buf + DP_DATA + ri * rsz + coff, row + coff, isint) != 0) { hit = 1; }
+            }
+        }
+        if (load64(&w + DW_ERR) != 0) { hit = 0 - 1; }
+    }
+    pg_free(buf);
+    return hit;
+}
+
+# Do two fields, INT or STR slots, hold the same value?
+fn _col_same(a, b, isint): i64 {
+    if (isint == 0) { return _memeq256(a, b); }
+    if (load64(a) == load64(b)) { return 1; }
+    return 0;
+}
+
+# Write each BYTES / TEXT value of `row` as its chain. The row arrives with the
+# value's address and length where its reference goes (page and length), and
+# leaves with the reference. PATRA_OK, or PATRA_ERR_IO with every chain already
+# written given back and no reference left in the row.
+fn _row_spill(fd, hdr, schema, ncols, row): i64 {
+    var r = PATRA_OK;
+    for (var i = 0; i < ncols; i = i + 1) {
+        if (_col_is_chain(load64(schema + SCH_START + i * SCH_ENTRY_SZ + SCH_CTYPE))) {
+            var off = row_field_offset(schema, ncols, i);
+            var head = 0;
+            if (r == PATRA_OK) {
+                var len = row_read_bytes_len(row, off);
+                head = _bytes_write_chain(fd, hdr, row_read_bytes_page(row, off), len);
+                if (len > 0) { if (head == 0) { r = PATRA_ERR_IO; } }
+            }
+            store64(row + off + BR_PAGE, head);
+        }
+    }
+    if (r != PATRA_OK) { _tbl_free_row_bytes(fd, hdr, row, schema, ncols); }
+    return r;
+}
+
+# Give up an INSERT: free its row and schema buffers, release the lock, return
+# `r`. Nothing has been written.
+fn _ins_refuse(db, fd, schema, row, r): i64 {
+    if (row != 0) { _pt_free(row); }
+    pg_free(schema);
+    _tx_unlock(db, fd);
+    return r;
+}
+
+# The end of every INSERT (1.17.1): SQL's and patra_insert_row's, which were two
+# copies of it, each fixed on its own (AUTOINCREMENT reached the second one at
+# 1.14.0). `row` is complete and valid but for its AUTOINCREMENT id and its
+# BYTES / TEXT values (_row_spill). In order: the id; with `ignore`, the
+# conflict probe, which answers PATRA_OK with no row affected; the values'
+# chains; the row; its index entries; the header. Everything that can refuse the
+# statement without a write comes before the first one. Consumes `row` and
+# `schema`, and releases the lock.
+fn _row_insert(db, fd, hdr, idx, schema, ncols, row, rsz, ignore): i64 {
+    var entry = _tbl_entry(hdr, idx);
+
+    # A column with no value given, or 0, takes the next id. The id is settled
+    # before the conflict probe so the probe sees the final key; one assigned
+    # here never conflicts, so OR IGNORE dedups on an explicit id only. The type
+    # is checked because until 1.17.1 an ALTER ... DROP COLUMN left the marker
+    # on whatever column took the dropped one's place.
+    var acol = load64(schema + SCH_AUTOINC_COL) - 1;
+    if (acol >= 0 && acol < ncols) {
+        if (load64(schema + SCH_START + acol * SCH_ENTRY_SZ + SCH_CTYPE) == COL_INT) {
+            var aoff = row_field_offset(schema, ncols, acol);
+            if (row_read_int(row, aoff) == 0) {
+                var ar = _autoinc_next(fd, hdr, entry, schema, ncols, rsz, acol, row + aoff);
+                if (ar != PATRA_OK) { return _ins_refuse(db, fd, schema, row, ar); }
+            }
+        }
+    }
+
+    if (ignore != 0) {
+        var cf = _row_conflict(fd, hdr, entry, schema, ncols, row, rsz);
+        if (cf < 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_FULL); }
+        if (cf != 0) {
+            store64(db + DB_ROWS_AFFECTED, 0);
+            return _ins_refuse(db, fd, schema, row, PATRA_OK);
+        }
+    }
+
+    # 1.17.0: the free list and page count as the writes find them. A failure
+    # past this point commits the header when either moved
+    # (_db_hdr_commit_moved): the pages a failed INSERT gives back restore the
+    # list exactly while their writes succeed, but a write failing as they are
+    # given back leaves written pages the on-disk list still names.
+    var pc0 = load64(hdr + HDR_PGCOUNT);
+    var fh0 = load64(hdr + HDR_FREEHEAD);
+    var r = _row_spill(fd, hdr, schema, ncols, row);
+    if (r == PATRA_OK) {
+        # The row and its index entries, or neither (tbl_insert).
+        r = tbl_insert(fd, hdr, idx, row, rsz, db + DB_LP_IDX, schema, ncols);
+        if (r != PATRA_OK) { _tbl_free_row_bytes(fd, hdr, row, schema, ncols); }
+        else { _db_record_insert(db, schema, ncols, row); }
+    }
+    _pt_free(row);
+    pg_free(schema);
+
+    if (r == PATRA_OK) { r = _db_hdr_commit(db, fd, hdr); }
+    else { _db_hdr_commit_moved(db, fd, hdr, pc0, fh0); }
+    _tx_unlock(db, fd);
+    return r;
 }
 
 fn _exec_insert(db): i64 {
@@ -844,360 +1016,159 @@ fn _exec_insert(db): i64 {
     var lk = _db_lock_ex(db);
     if (lk != PATRA_OK) { return lk; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
-    var spg = 0;
+    var spg = 0;             # out-param only; an INSERT never rewrites the schema
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
+    var tor = _tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema);
     if (tor != PATRA_OK) {
         _tx_unlock(db, fd);
         return tor;
     }
-    var entry = _tbl_entry(hdr, idx);
-
-    # 1.17.0: the free list and page count as the statement found them. A
-    # failure past this point commits the header when either moved
-    # (_db_hdr_commit_moved): the chains a failed INSERT gives back restore
-    # the list exactly while their writes succeed, but a write failing as they
-    # are given back leaves written pages the on-disk list still names.
-    var pc0 = load64(hdr + HDR_PGCOUNT);
-    var fh0 = load64(hdr + HDR_FREEHEAD);
     var ncols = _sch_ncols_clamped(schema);
     var nvals = load64(_spr() + PR_COUNT);
-    var ins_nc = load64(_spr() + PR_INS_NCOLS);
 
     # Positional INSERT supplies one value per schema column in declaration
     # order; column-list INSERT (INSERT INTO t (a, b) VALUES ...) supplies one
     # value per named column. Either form must balance value count against the
     # column count it implies.
-    if (ins_nc == 0) {
-        if (nvals != ncols) {
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return PATRA_ERR_COLCOUNT;
-        }
-    } else {
-        if (nvals != ins_nc) {
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return PATRA_ERR_COLCOUNT;
-        }
-    }
+    var ins_nc = load64(_spr() + PR_INS_NCOLS);
+    var want = ncols;
+    if (ins_nc != 0) { want = ins_nc; }
+    if (nvals != want) { return _ins_refuse(db, fd, schema, 0, PATRA_ERR_COLCOUNT); }
 
+    # Columns left unnamed keep the zero / empty default.
     var rsz = row_compute_size(schema, ncols);
     var row = _pt_alloc(rsz);
-    if (row == 0) {      # 1.16.2: checked (it was a memset through 0)
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_IO;
-    }
-    memset(row, 0, rsz);
+    if (row == 0) { return _ins_refuse(db, fd, schema, 0, PATRA_ERR_IO); }
+    _pt_zero(row, rsz);
 
-    # 1.16.2: every refusal inside this loop gives back the TEXT chains already
-    # written for the row. They returned without, and the header was not
-    # committed, so the next statement re-read a free list whose head was now a
-    # TEXT page; the next allocation followed it and lost the rest of the list.
     for (var i = 0; i < nvals; i = i + 1) {
         var item = _spr() + PR_ITEMS + i * IR_SZ;
-        var vtype = load64(item + IR_TYPE);
         # Target column: positional binds value i to column i; column-list binds
-        # value i to its i-th named column. Columns left unnamed keep the
-        # zero/empty default from the memset above.
+        # value i to its i-th named column.
         var ci = i;
         if (ins_nc != 0) {
             var citem = _spr() + PR_INS_COLS + i * INSCOL_SZ;
             ci = _wh_resolve_col(schema, ncols, load64(citem + INSCOL_PTR), load64(citem + INSCOL_LEN));
-            if (ci < 0) {
-                _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                _pt_free(row);
-                pg_free(schema);
-                _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                _tx_unlock(db, fd);
-                return PATRA_ERR_NOTFOUND;
-            }
+            if (ci < 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_NOTFOUND); }
         }
         var ctype = load64(schema + SCH_START + ci * SCH_ENTRY_SZ + SCH_CTYPE);
         var off = row_field_offset(schema, ncols, ci);
-
-        if (vtype == COL_INT) {
-            if (ctype != COL_INT) {
-                _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                _pt_free(row);
-                pg_free(schema);
-                _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                _tx_unlock(db, fd);
-                return PATRA_ERR_TYPE;
-            }
+        if (load64(item + IR_TYPE) == COL_INT) {
+            if (ctype != COL_INT) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_TYPE); }
             row_write_int(row, off, load64(item + IR_IVAL));
         } else {
-            # String literal: COL_STR writes the fixed 256-byte slot; COL_TEXT
-            # spills the payload to a chain and stores its (page, len) ref. A
+            # String: COL_STR takes the fixed 256-byte slot; COL_TEXT spills to a
+            # chain once the statement is known to go ahead (_row_spill). A
             # COL_BYTES / COL_INT target is a type error.
+            var sp = load64(item + IR_SPTR);
+            var sl = load64(item + IR_SLEN);
             if (ctype == COL_STR) {
                 # A STR slot holds COL_STR_SZ - 1 bytes plus a NUL. Truncating
                 # silently made two distinct values indistinguishable on disk.
                 # (audit 2026-08-18 S2-8)
-                if (load64(item + IR_SLEN) > COL_STR_SZ - 1) {
-                    _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                    _pt_free(row);
-                    pg_free(schema);
-                    _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                    _tx_unlock(db, fd);
-                    return PATRA_ERR_ROWSZ;
-                }
-                row_write_str(row, off, load64(item + IR_SPTR), load64(item + IR_SLEN));
+                if (sl > COL_STR_SZ - 1) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_ROWSZ); }
+                if (_str_has_nul(sp, sl) != 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_PARAM); }
+                row_write_str(row, off, sp, sl);
             } elif (ctype == COL_TEXT) {
-                var tlen = load64(item + IR_SLEN);
-                var thead = _bytes_write_chain(fd, hdr, load64(item + IR_SPTR), tlen);
-                # 1.16.2: checked. A refused chain stored a reference to page 0
-                # with the text's length, which no read could follow. The
-                # chain gave its own pages back; free the row's earlier ones.
-                if (tlen > 0) {
-                    if (thead == 0) {
-                        _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                        _pt_free(row);
-                        pg_free(schema);
-                        _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                        _tx_unlock(db, fd);
-                        return PATRA_ERR_IO;
-                    }
-                }
-                row_write_bytes_ref(row, off, thead, tlen);
-            } else {
-                _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                _pt_free(row);
-                pg_free(schema);
-                _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                _tx_unlock(db, fd);
-                return PATRA_ERR_TYPE;
-            }
+                row_write_bytes_ref(row, off, sp, sl);
+            } else { return _ins_refuse(db, fd, schema, row, PATRA_ERR_TYPE); }
         }
     }
-
-    # AUTOINCREMENT: if this table has an auto-id column and the row carries no
-    # explicit value for it (omitted column => 0 from memset, or positional 0),
-    # assign next id = current max + 1 (1 for an empty table). Done before the
-    # OR IGNORE probe so the probe sees the final key; an auto id never collides,
-    # so OR IGNORE only ever dedups on an explicitly-supplied id.
-    var aic = load64(schema + SCH_AUTOINC_COL);
-    if (aic != 0) {
-        var acol = aic - 1;
-        if (acol < ncols) {
-            var aoff = row_field_offset(schema, ncols, acol);
-            if (row_read_int(row, aoff) == 0) {
-                var aok = 1;
-                var amax = _max_int_col(fd, entry, schema, ncols, acol, &aok);
-                if (aok == 0) {
-                    _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                    _pt_free(row);
-                    pg_free(schema);
-                    _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                    _tx_unlock(db, fd);
-                    return PATRA_ERR_IO;
-                }
-                row_write_int(row, aoff, amax + 1);
-            }
-        }
-    }
-
-    # INSERT OR IGNORE: probe the indexed column for an existing row with
-    # the same key. On hit, return PATRA_OK without inserting. Only fires
-    # when the table has an index — without one there's no conflict to detect.
-    # STR-indexed cols are hash-keyed: btree_search returns candidates, then
-    # we byte-compare the 256-byte slot in each candidate row to filter false
-    # positives from hash collisions.
-    if (load64(_spr() + PR_INSERT_IGNORE) != 0) {
-        var iic = load64(schema + SCH_IDX_COL);
-        if (iic >= 0) {
-            if (iic < ncols) {
-                var iir = load64(schema + SCH_IDX_ROOT);
-                if (iir != 0) {
-                    var pkey = _idx_key_from_row(schema, ncols, iic, row);
-                    var ictype = load64(schema + SCH_START + iic * SCH_ENTRY_SZ + SCH_CTYPE);
-                    var ihit = 0;
-                    if (ictype == COL_INT) {
-                        # Filter tombstones: a lazy-deleted INT key keeps its
-                        # btree slot with value -1, so a plain count would false-
-                        # hit a deleted-then-reinserted key. Require a live ref.
-                        # 1.14.0: collect ALL refs, not the first 256 — see
-                        # _idx_probe_refs. A truncated probe reported "no
-                        # conflict" and OR IGNORE duplicated the row.
-                        var sncell = _pt_alloc(8);
-                        var sprobe = 0;
-                        if (sncell != 0) {
-                            sprobe = _idx_probe_refs(fd, hdr, iir, pkey, sncell);
-                        }
-                        if (sprobe == 0) {
-                            # Cannot decide (too many refs, or out of memory).
-                            # Refusing is the only safe answer: inserting would
-                            # silently duplicate, and claiming a conflict would
-                            # silently drop a legitimate row.
-                            #
-                            # Clean up exactly as the ihit path below does: the
-                            # bind loop has already written this row's TEXT and
-                            # BYTES chains, and abandoning without reclaiming
-                            # them orphans those pages for the life of the file.
-                            if (sncell != 0) { _pt_free(sncell); }
-                            _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                            _pt_free(row);
-                            pg_free(schema);
-                            _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var snr = load64(sncell);
-                        for (var spri = 0; spri < snr; spri = spri + 1) {
-                            if (ihit == 0) {
-                                if (load64(sprobe + spri * 8) != (0 - 1)) { ihit = 1; }
-                            }
-                        }
-                        _pt_free(sncell);
-                        _pt_free(sprobe);
-                    } else {
-                        # 1.14.0: collect ALL refs — see _idx_probe_refs.
-                        var rncell = _pt_alloc(8);
-                        var refs = 0;
-                        if (rncell != 0) {
-                            refs = _idx_probe_refs(fd, hdr, iir, pkey, rncell);
-                        }
-                        if (refs == 0) {
-                            # Same reclaim as the INT branch above.
-                            if (rncell != 0) { _pt_free(rncell); }
-                            _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                            _pt_free(row);
-                            pg_free(schema);
-                            _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var nrefs = load64(rncell);
-                        _pt_free(rncell);
-                        var icoff = row_field_offset(schema, ncols, iic);
-                        var pbuf = pg_alloc();
-                        # 1.16.2: checked. Without it the probe cannot decide,
-                        # which refuses, as a refs refusal above does.
-                        if (pbuf == 0) {
-                            _pt_free(refs);
-                            _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                            _pt_free(row);
-                            pg_free(schema);
-                            _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var lpg = 0 - 1;
-                        for (var ri = 0; ri < nrefs; ri = ri + 1) {
-                            if (ihit == 0) {
-                                var iref = load64(refs + ri * 8);
-                                if (iref != (0 - 1)) {
-                                    var rpg = _bt_ref_pg(iref);
-                                    var rsl = _bt_ref_slot(iref);
-                                    var pok = 1;
-                                    if (rpg != lpg) {
-                                        if (page_read_checked(fd, hdr, rpg, pbuf) != PATRA_OK) {
-                                            lpg = 0 - 1;
-                                            pok = 0;
-                                        } else { lpg = rpg; }
-                                    }
-                                    var prp = 0;
-                                    if (pok == 1) { prp = _bt_row_ptr(pbuf, rsl, rsz); }
-                                    if (prp != 0) {
-                                        if (_memeq256(prp + icoff, row + icoff)) {
-                                            ihit = 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        pg_free(pbuf);
-                        _pt_free(refs);
-                    }
-                    if (ihit != 0) {
-                        # Row is being skipped — reclaim any TEXT/BYTES chains
-                        # the bind loop already wrote so they don't orphan.
-                        _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-                        _pt_free(row);
-                        pg_free(schema);
-                        store64(db + DB_ROWS_AFFECTED, 0);
-                        _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                        _tx_unlock(db, fd);
-                        return PATRA_OK;
-                    }
-                }
-            }
-        }
-    }
-
-    var r = tbl_insert(fd, hdr, idx, row, rsz, db + DB_LP_IDX);
-    # 1.16.2: a row that was not stored gives back the TEXT chains the bind
-    # loop wrote for it — they were leaked, and in autocommit the on-disk free
-    # list still named their pages.
-    if (r != PATRA_OK) { _tbl_free_row_bytes(fd, hdr, row, schema, ncols); }
-
-    if (r == PATRA_OK) { _db_record_insert(db, schema, ncols, row); }
-
-    # Maintain B-tree index
-    var ierr = 0;
-    var sdirty = 0;
-    if (r == PATRA_OK) {
-        var ic = load64(schema + SCH_IDX_COL);
-        var pins = 0;
-        var ikey = 0;
-        if (ic >= 0) {
-            if (ic < ncols) {
-                var ir = load64(schema + SCH_IDX_ROOT);
-                if (ir != 0) {
-                    ikey = _idx_key_from_row(schema, ncols, ic, row);
-                    var nr = btree_insert(fd, hdr, ir, ikey, _tbl_last_ref_get());
-                    ierr = _bt_err_get();
-                    pins = 1;
-                    if (nr != ir) {
-                        store64(schema + SCH_IDX_ROOT, nr);
-                        sdirty = 1;
-                    }
-                }
-            }
-        }
-        # 1.17.0: the named indexes. One that refuses the row takes back the
-        # entries the others made (_ix_named_insert) and the primary's, and the
-        # row goes as for a primary refusal below.
-        if (ierr == 0) {
-            if (_ix_named_insert(fd, hdr, schema, ncols, row, _tbl_last_ref_get(), &sdirty) != PATRA_OK) {
-                ierr = 1;
-                if (pins != 0) {
-                    btree_remove_ref(fd, hdr, load64(schema + SCH_IDX_ROOT), ikey, _tbl_last_ref_get());
-                }
-            }
-        }
-        # A root that moved is written once, after every index has the row.
-        if (sdirty != 0) { page_write(fd, spg, schema); }
-    }
-    # 1.16.2: the index could not take the row (_bt_err_get). It used to stay in
-    # the table and out of the index, which index lookups trust. Take it back,
-    # with its chains, and fail the statement; the header is still committed,
-    # because the pages the attempt allocated must not stay on the on-disk free
-    # list. A B-tree split that failed part-way can still have cost other keys
-    # their entries outside a transaction (roadmap); inside one, the statement's
-    # failure marks the transaction and COMMIT rolls it back.
-    if (ierr != 0) {
-        if (tbl_unappend(fd, hdr, idx, _tbl_last_ref_get(), rsz) == PATRA_OK) {
-            _tbl_free_row_bytes(fd, hdr, row, schema, ncols);
-            store64(db + DB_ROWS_AFFECTED, 0);
-        }
-    }
-
-    _pt_free(row);
-    pg_free(schema);
-
-    if (r == PATRA_OK) { r = _db_hdr_commit(db, fd, hdr); }
-    else { _db_hdr_commit_moved(db, fd, hdr, pc0, fh0); }
-    if (r == PATRA_OK) { if (ierr != 0) { r = PATRA_ERR_IO; } }
-    _tx_unlock(db, fd);
-    return r;
+    return _row_insert(db, fd, hdr, idx, schema, ncols, row, rsz, load64(_spr() + PR_INSERT_IGNORE));
 }
 
 # ── Exec: UPDATE ────────────────────
+
+# Sort the `n` words at `a` ascending (Shell sort: short lists, no allocation).
+fn _ref_sort(a, n): i64 {
+    var gap = 1;
+    while (gap < n / 3) { gap = gap * 3 + 1; }
+    while (gap > 0) {
+        for (var i = gap; i < n; i = i + 1) {
+            var v = load64(a + i * 8);
+            var j = i;
+            while (j >= gap) {
+                var u = load64(a + (j - gap) * 8);
+                if (u > v) { store64(a + j * 8, u); j = j - gap; }
+                else { store64(a + j * 8, v); j = 0 - 1; }
+            }
+            if (j >= 0) { store64(a + j * 8, v); }
+        }
+        gap = gap / 3;
+    }
+    return 0;
+}
+
+# The data pages an UPDATE or DELETE has to visit, when an index narrows its
+# WHERE (1.17.1): their numbers, each once, in a buffer at `out` the caller
+# frees, and how many — or -1, with 0 at `out`, when it must visit the whole
+# table. Both read and tested every row of the table, where a SELECT with the
+# same WHERE went through the B-tree. (request 2026-10-30, from sit 1.13.0)
+#
+# ⚠ Every page is read first, and must be one this table is known to own
+# (table.cyr _dp_owned): an index entry that outlived its row — an autocommit
+# write that failed, a power loss, a file an old patra wrote — can name a page
+# that is free or another table's by now. A SELECT that followed one found
+# nothing there that matched; an UPDATE or DELETE would change it. A page from
+# before 1.17.1 does not say whose it is, so the first write to each such table
+# goes the long way, and the pages it writes say so from then on.
+#
+# A table whose rows would fit two pages is not worth the index: reading the
+# node and the page to check costs more than reading the table.
+fn _dml_plan(fd, hdr, entry, schema, ncols, rsz, out): i64 {
+    store64(out, 0);
+    if (load64(_spr() + PR_WHERE_N) == 0) { return 0 - 1; }
+    if (load64(entry + TBL_NROWS) <= _dp_pcap(rsz) * 2) { return 0 - 1; }
+    var refs = _pt_alloc(IDX_PLAN_MAX * 8);
+    var buf = pg_alloc();
+    var n = 0 - 1;
+    var pi[32];                              # PI_SZ: not used, every row is tested
+    if (refs != 0 && buf != 0) { n = _idx_plan(fd, hdr, schema, ncols, load64(entry + TBL_NROWS), refs, &pi); }
+    var np = 0;
+    if (n >= 0) {
+        _ref_sort(refs, n);
+        var last = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            var ref = load64(refs + i * 8);
+            if (ref != (0 - 1)) {
+                var pg = _bt_ref_pg(ref);
+                if (pg != last) {
+                    store64(refs + np * 8, pg);
+                    np = np + 1;
+                    last = pg;
+                }
+            }
+        }
+        for (var c = 0; c < np; c = c + 1) {
+            if (n >= 0) {
+                if (page_read_checked(fd, hdr, load64(refs + c * 8), buf) != PATRA_OK) { n = 0 - 1; }
+                elif (_dp_owned(buf, load64(entry + TBL_SCHEMA)) != 1) { n = 0 - 1; }
+            }
+        }
+    }
+    pg_free(buf);
+    if (n < 0) { _pt_free(refs); return 0 - 1; }
+    store64(out, refs);
+    return np;
+}
+
+# End an UPDATE or DELETE that answered `r`: commit the header and release the
+# lock. 1.17.1: only when the statement wrote — a WHERE that matches nothing
+# used to write and sync the header all the same.
+fn _dml_finish(db, fd, hdr, pc0, fh0, r): i64 {
+    var wrote = 0;
+    if (_tbl_rows_affected_get() != 0) { wrote = 1; }
+    if (r == PATRA_ERR_IO || r == PATRA_ERR_FULL || r == PATRA_ERR_PAGE) { wrote = 1; }
+    var hc = PATRA_OK;
+    # 1.16.2: also after a failure — the rows changed before it are on disk, and
+    # the header that describes them must be too.
+    if (wrote != 0) { hc = _db_hdr_commit(db, fd, hdr); }
+    else { hc = _db_hdr_commit_moved(db, fd, hdr, pc0, fh0); }
+    if (r == PATRA_OK) { r = hc; }
+    _tx_unlock(db, fd);
+    return r;
+}
 
 fn _exec_update(db): i64 {
     var fd = _db_fd(db);
@@ -1206,33 +1177,32 @@ fn _exec_update(db): i64 {
     var lk = _db_lock_ex(db);
     if (lk != PATRA_OK) { return lk; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
-    var spg = 0;
+    var spg = 0;             # out-param only; index roots never move (_bt_split)
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
+    var tor = _tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema);
     if (tor != PATRA_OK) {
         _tx_unlock(db, fd);
         return tor;
     }
+    var pc0 = load64(hdr + HDR_PGCOUNT);
+    var fh0 = load64(hdr + HDR_FREEHEAD);
     var ncols = _sch_ncols_clamped(schema);
-    var rsz = row_compute_size(schema, ncols);
 
-    var r = tbl_update(fd, hdr, idx, rsz, schema, ncols, _spr());
-    if (r == PATRA_OK) { store64(db + DB_ROWS_AFFECTED, _tbl_rows_affected_get()); }
-
-    # Write schema page if index root may have changed. 1.16.2: also after a
-    # failure — the rows updated before it are on disk, their chains came off
-    # the free list, and an index split may have moved the root; the header
-    # and schema that describe them must reach the disk too.
-    var sw = page_write(fd, spg, schema);
-    var hc = _db_hdr_commit(db, fd, hdr);
-    if (r == PATRA_OK) { r = sw; }
-    if (r == PATRA_OK) { r = hc; }
+    _tbl_rows_affected_set(0);
+    # WHERE conditions are type-checked before any row is touched, same as
+    # tbl_update's SET list. (audit 2026-08-18 S2-7)
+    var r = where_validate_types(schema, ncols, _spr());
+    if (r == PATRA_OK) {
+        var list = 0;
+        var rsz = row_compute_size(schema, ncols);
+        var ln = _dml_plan(fd, hdr, _tbl_entry(hdr, idx), schema, ncols, rsz, &list);
+        r = tbl_update(fd, hdr, idx, rsz, schema, ncols, _spr(), list, ln);
+        _pt_free(list);
+    }
     pg_free(schema);
-    _tx_unlock(db, fd);
-    return r;
+    if (r == PATRA_OK) { store64(db + DB_ROWS_AFFECTED, _tbl_rows_affected_get()); }
+    return _dml_finish(db, fd, hdr, pc0, fh0, r);
 }
 
 # ── Exec: DELETE ────────────────────
@@ -1244,29 +1214,33 @@ fn _exec_delete(db): i64 {
     var lk = _db_lock_ex(db);
     if (lk != PATRA_OK) { return lk; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
     var spg = 0;             # out-param only; this path never rewrites the schema
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
+    var tor = _tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema);
     if (tor != PATRA_OK) {
         _tx_unlock(db, fd);
         return tor;
     }
+    var pc0 = load64(hdr + HDR_PGCOUNT);
+    var fh0 = load64(hdr + HDR_FREEHEAD);
     var ncols = _sch_ncols_clamped(schema);
-    var rsz = row_compute_size(schema, ncols);
 
-    var r = tbl_delete(fd, hdr, idx, rsz, schema, ncols, _spr());
-    if (r == PATRA_OK) { store64(db + DB_ROWS_AFFECTED, _tbl_rows_affected_get()); }
+    _tbl_rows_affected_set(0);
+    var r = where_validate_types(schema, ncols, _spr());
+    if (r == PATRA_OK) {
+        var list = 0;
+        var rsz = row_compute_size(schema, ncols);
+        var ln = _dml_plan(fd, hdr, _tbl_entry(hdr, idx), schema, ncols, rsz, &list);
+        r = tbl_delete(fd, hdr, idx, rsz, schema, ncols, _spr(), list, ln, db + DB_LP_IDX);
+        _pt_free(list);
+    }
     pg_free(schema);
-
-    # DELETE compacts/frees data pages, so the cached tail page may be gone.
-    store64(db + DB_LP_IDX, 0 - 1);
-    var hc = _db_hdr_commit(db, fd, hdr);
-    if (r == PATRA_OK) { r = hc; }
-    _tx_unlock(db, fd);
-    return r;
+    if (r == PATRA_OK) { store64(db + DB_ROWS_AFFECTED, _tbl_rows_affected_get()); }
+    # tbl_delete keeps the tail-page cache on a page of the chain; a delete that
+    # failed part-way does not say.
+    else { store64(db + DB_LP_IDX, 0 - 1); }
+    return _dml_finish(db, fd, hdr, pc0, fh0, r);
 }
 
 # ── Exec: DROP TABLE ────────────────────
@@ -1286,11 +1260,29 @@ fn _exec_drop(db): i64 {
         return PATRA_ERR_NOTFOUND;
     }
 
-    var r = tbl_drop(fd, hdr, idx);
-    # DROP frees the table's pages and shifts directory indices, so any cached
-    # (idx, page) is stale.
-    store64(db + DB_LP_IDX, 0 - 1);
-    if (r == PATRA_OK) { r = _db_hdr_commit(db, fd, hdr); }
+    # 1.17.1: out of the directory first, on disk, and its pages freed after —
+    # they used to go first, and a process killed on the way left the directory
+    # naming a table of free pages. Nothing is dropped whose schema page cannot
+    # be read. 1.16.2: the buffers first, checked.
+    var was[64];                             # its directory entry (TBL_ENTRY_SZ)
+    _pt_copy(&was, _tbl_entry(hdr, idx), TBL_ENTRY_SZ);
+    var schema = pg_alloc();
+    var buf = pg_alloc();
+    var r = PATRA_ERR_IO;
+    if (schema != 0 && buf != 0) { r = page_read_checked(fd, hdr, load64(&was + TBL_SCHEMA), schema); }
+    if (r == PATRA_OK) {
+        _tbl_forget(hdr, idx);
+        # The directory's entries have moved, so any cached (idx, page) is stale.
+        store64(db + DB_LP_IDX, 0 - 1);
+        r = _db_hdr_commit(db, fd, hdr);
+        if (r == PATRA_OK) { r = _db_sync_batch(db, fd); }
+        if (r == PATRA_OK) {
+            _tbl_free_all(fd, hdr, &was, schema, buf);
+            r = _db_hdr_commit(db, fd, hdr);
+        }
+    }
+    pg_free(schema);
+    pg_free(buf);
     _tx_unlock(db, fd);
     return r;
 }
@@ -1393,10 +1385,194 @@ fn _exec_alter_rename_col(db): i64 {
     return hc;
 }
 
-# ALTER TABLE t ADD COLUMN name INT|STR
-# Gathers all rows, frees old data+btree pages, rewrites schema, re-inserts rows
-# with the default value (0 / empty string) in the new trailing column. The B-tree
-# is rebuilt when the table had an index.
+# ── ALTER ADD / DROP COLUMN: build, switch, free (1.17.1) ────────────────────
+#
+# Both change the width of every row, so both rebuild the table: a new chain of
+# data pages in the new layout, a new tree for each index (refs change with the
+# rows), a new schema page. All of it is written before anything that exists is
+# touched, and then one page write — the header, whose directory entry names the
+# table's schema page and data root, and counts its columns and rows — makes it
+# the table. The old pages are freed after that.
+#
+# So an ALTER happens or it does not, in autocommit too. Until 1.17.1 the rows
+# were read into memory (a buffer the size of the table), the old pages freed,
+# and the rows inserted again one at a time over them: a disk that filled on the
+# way, or a write that failed, kept the rows it had reached and lost the rest,
+# as the statement's error then said (architecture note 005 as it was). It now
+# needs room in the file for the second copy while it runs, and one page of
+# memory for each side.
+
+# Free what a rebuild that failed had written: the pages of its chain from
+# `root`, up to the page `at` it was on, whose link is not written yet; `next`,
+# the page taken to follow it; its trees, whose roots are in the schema `ns`;
+# and its schema page. Any of them may be 0.
+fn _alter_undo(fd, hdr, root, at, next, ns, nspg, buf): i64 {
+    _ix_free_all(fd, hdr, ns);
+    var cur = root;
+    while (cur != 0 && cur != at) {
+        var nx = 0;
+        if (page_read_checked(fd, hdr, cur, buf) == PATRA_OK) { nx = load64(buf + DP_NEXT); }
+        page_free(fd, hdr, cur);
+        cur = nx;
+    }
+    if (next != 0) { page_free(fd, hdr, next); }
+    if (at != 0) { page_free(fd, hdr, at); }
+    if (nspg != 0) { page_free(fd, hdr, nspg); }
+    return 0;
+}
+
+# Rebuild table `idx` under the schema `ns`, a page buffer that describes its
+# new columns and indexes. A new row is the old one's bytes [0, a) and then
+# [b, end), followed by zeros (an added column's default). `dropped` is the old
+# column that goes, or -2 for none (_tbl_free_chain's `only`). `old` is the
+# table's schema now.
+#
+# Consumes `old` and `ns`, commits, releases the lock. On any error before the
+# switch the table is as it was.
+fn _alter_rebuild(db, fd, hdr, idx, spg, old, ns, a, b, dropped): i64 {
+    var entry = _tbl_entry(hdr, idx);
+    var nc_old = _sch_ncols_clamped(old);
+    var nc_new = _sch_ncols_clamped(ns);
+    var rsz_old = row_compute_size(old, nc_old);
+    var rsz_new = row_compute_size(ns, nc_new);
+    var tail = rsz_old - b;
+    var per = _dp_pcap(rsz_new);
+    var pc0 = load64(hdr + HDR_PGCOUNT);
+    var fh0 = load64(hdr + HDR_FREEHEAD);
+
+    # The new trees' roots take the old ones' places in `ns` one by one.
+    var nslots = _ix_slots(ns);
+    for (var k0 = 0; k0 < nslots; k0 = k0 + 1) { store64(_ix_root_at(ns, k0), 0); }
+
+    var r = PATRA_OK;
+    var ib = pg_alloc();
+    var ob = pg_alloc();
+    var nspg = 0;
+    var root = 0;
+    var at = 0;
+    var next = 0;
+    var nrows = 0;
+    if (ib == 0 || ob == 0) { r = PATRA_ERR_IO; }
+    else {
+        nspg = page_alloc(fd, hdr);
+        if (nspg != 0) { root = page_alloc(fd, hdr); }
+        if (root == 0) { r = PATRA_ERR_FULL; }
+    }
+    at = root;
+
+    # The rows, a page at a time on both sides.
+    if (r == PATRA_OK) {
+        page_init_data(ob);
+        _dp_stamp(ob, nspg);
+        var on = 0;
+        var w[96];                           # DW_SZ
+        _dp_walk_tbl(&w, entry, rsz_old);
+        while (r == PATRA_OK && _dp_step(fd, hdr, &w, ib) != 0) {
+            var nr = _dp_nrows_clamped(ib, rsz_old);
+            var i = 0;
+            while (i < nr) {
+                if (on == per) {
+                    next = page_alloc(fd, hdr);
+                    if (next == 0) { r = PATRA_ERR_FULL; i = nr; continue; }
+                    store64(ob + DP_NROWS, on);
+                    store64(ob + DP_NEXT, next);
+                    r = page_write(fd, at, ob);
+                    if (r != PATRA_OK) { i = nr; continue; }
+                    at = next;
+                    next = 0;
+                    page_init_data(ob);
+                    _dp_stamp(ob, nspg);
+                    on = 0;
+                }
+                var src = ib + DP_DATA + i * rsz_old;
+                var dst = ob + DP_DATA + on * rsz_new;
+                _pt_copy(dst, src, a);
+                if (tail > 0) { _pt_copy(dst + a, src + b, tail); }
+                on = on + 1;
+                nrows = nrows + 1;
+                i = i + 1;
+            }
+        }
+        if (r == PATRA_OK) { r = load64(&w + DW_ERR); }
+        if (r == PATRA_OK) {
+            store64(ob + DP_NROWS, on);
+            r = page_write(fd, at, ob);
+        }
+    }
+
+    # Every index over them, then the schema page that names them all.
+    for (var k = 0; k < nslots; k = k + 1) {
+        var ixc = load64(_ix_col_at(ns, k));
+        if (r == PATRA_OK && ixc >= 0 && ixc < nc_new) {
+            var ixr = _ix_build(fd, hdr, root, nspg, nrows, ns, nc_new, ixc, &r);
+            store64(_ix_root_at(ns, k), ixr);
+        }
+    }
+    if (r == PATRA_OK) { r = page_write(fd, nspg, ns); }
+    if (r == PATRA_OK) { r = _db_barrier(db, fd); }
+
+    if (r != PATRA_OK) {
+        if (ib != 0) { _alter_undo(fd, hdr, root, at, next, ns, nspg, ib); }
+        pg_free(ib);
+        pg_free(ob);
+        pg_free(old);
+        pg_free(ns);
+        _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
+        _tx_unlock(db, fd);
+        return r;
+    }
+
+    # The switch. In autocommit the new table must be on disk before the header
+    # that names it — the kernel writes them in any order — and that header
+    # before an old page is overwritten, whatever the sync mode: BATCH leaves it
+    # unsynced.
+    var was[64];                             # the old directory entry (TBL_ENTRY_SZ)
+    _pt_copy(&was, entry, TBL_ENTRY_SZ);
+    store64(entry + TBL_NCOLS, nc_new);
+    store64(entry + TBL_ROOT, root);
+    store64(entry + TBL_NROWS, nrows);
+    store64(entry + TBL_SCHEMA, nspg);
+    store64(db + DB_LP_IDX, 0 - 1);
+    r = _db_hdr_commit(db, fd, hdr);
+    if (r == PATRA_OK) { r = _db_sync_batch(db, fd); }
+
+    # A commit that failed may or may not have reached the file, so the old
+    # pages are left as they are — whichever table the next statement reads is
+    # whole — and leak.
+    if (r == PATRA_OK) {
+        _tbl_free_chain(fd, hdr, &was, old, nc_old, rsz_old, ib, dropped);
+        _ix_free_all(fd, hdr, old);
+        page_free(fd, hdr, spg);
+        r = _db_hdr_commit(db, fd, hdr);
+    }
+    pg_free(ib);
+    pg_free(ob);
+    pg_free(old);
+    pg_free(ns);
+    _tx_unlock(db, fd);
+    return r;
+}
+
+# Outside a transaction, sync what this statement has written before it writes
+# what names it (1.17.1).
+fn _db_barrier(db, fd): i64 {
+    if (load64(db + DB_TX) != 0) { return PATRA_OK; }
+    if (_pt_fdatasync(fd) < 0) { store64(db + DB_SYNC_ERR, 1); return PATRA_ERR_IO; }
+    return PATRA_OK;
+}
+
+# In autocommit BATCH mode, where _db_hdr_commit leaves the header unsynced:
+# sync it now, for a statement about to overwrite pages the header on disk may
+# still name.
+fn _db_sync_batch(db, fd): i64 {
+    if (load64(db + DB_TX) != 0) { return PATRA_OK; }
+    if (load64(db + DB_SYNC_MODE) != PATRA_SYNC_BATCH) { return PATRA_OK; }
+    if (_pt_fdatasync(fd) < 0) { store64(db + DB_SYNC_ERR, 1); return PATRA_ERR_IO; }
+    return PATRA_OK;
+}
+
+# ALTER TABLE t ADD COLUMN name INT|STR|BYTES|TEXT
+# Every row gains the column at its end, with its default: 0, or empty.
 fn _exec_alter_add(db): i64 {
     var fd = _db_fd(db);
     var hdr = _db_hdr(db);
@@ -1404,319 +1580,54 @@ fn _exec_alter_add(db): i64 {
     var lk = _db_lock_ex(db);
     if (lk != PATRA_OK) { return lk; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
     var spg = 0;
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
+    var tor = _tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema);
     if (tor != PATRA_OK) { _tx_unlock(db, fd); return tor; }
-    var entry = _tbl_entry(hdr, idx);
-    var ncols_old = _sch_ncols_clamped(schema);
+    var ncols = _sch_ncols_clamped(schema);
 
     var it = _spr() + PR_ITEMS;
     var nc_ptr = load64(it + CR_NPTR);
     var nc_len = load64(it + CR_NLEN);
     var nc_type = load64(it + CR_TYPE);
 
-    # Reject if the new column name already exists
-    if (_wh_resolve_col(schema, ncols_old, nc_ptr, nc_len) >= 0) {
+    # 1.16.1: the name before the cap, as in tbl_create. The cap came first, so
+    # on a table of MAX_COLS columns adding one of them answered
+    # PATRA_ERR_COLCOUNT where a narrower table answered PATRA_ERR_EXISTS.
+    var no = PATRA_OK;
+    if (_wh_resolve_col(schema, ncols, nc_ptr, nc_len) >= 0) { no = PATRA_ERR_EXISTS; }
+    elif (ncols >= MAX_COLS) { no = PATRA_ERR_COLCOUNT; }
+    # 1.14.0: a row must fit one page, as tbl_create has enforced since the
+    # 2026-08-18 audit's S0-1. Unchecked, the rebuild dropped every row — the
+    # whole table — and answered PATRA_OK.
+    elif (row_compute_size(schema, ncols) + row_col_size(nc_type) > PAGE_SIZE - DP_DATA) { no = PATRA_ERR_ROWSZ; }
+    var ns = 0;
+    if (no == PATRA_OK) {
+        ns = pg_alloc();
+        if (ns == 0) { no = PATRA_ERR_IO; }
+    }
+    if (no != PATRA_OK) {
         pg_free(schema);
         _tx_unlock(db, fd);
-        return PATRA_ERR_EXISTS;
-    }
-    # 1.16.1: the cap after the name, as in tbl_create — it came first, so on a
-    # table of MAX_COLS columns adding one of them answered PATRA_ERR_COLCOUNT
-    # where a narrower table answered PATRA_ERR_EXISTS.
-    if (ncols_old >= MAX_COLS) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_COLCOUNT;
+        return no;
     }
 
-    var rsz_old = row_compute_size(schema, ncols_old);
-    var rsz_new = rsz_old + row_col_size(nc_type);
-
-    # 1.14.0: refuse a widening that will not fit a page — BEFORE any page is
-    # freed. tbl_create has enforced this since the 2026-08-18 audit's S0-1
-    # (`rowsz > PAGE_SIZE - DP_DATA` => PATRA_ERR_ROWSZ), but ALTER reached the
-    # same geometry by a different road and never checked. The sequence below
-    # stages the rows, FREES every data page, then re-inserts — and tbl_insert
-    # rejects each over-wide row while its return is discarded, so the table
-    # came back empty and the statement returned PATRA_OK. Silent, total,
-    # unrecoverable loss of the table's contents from one legal-looking
-    # `ALTER TABLE t ADD COLUMN c STR`.
-    if (rsz_new > PAGE_SIZE - DP_DATA) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_ROWSZ;
-    }
-
-    # 1.16.2: counted from the chain, not TBL_NROWS, which can read low (see
-    # tbl_chain_rows): staging stopped at that count, and the rows past it —
-    # the newest — were freed with the chain and never put back.
-    var nrows = tbl_chain_rows(fd, hdr, idx, rsz_old);
-    if (nrows < 0) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_IO;
-    }
-
-    # Stage rows into a scratch buffer with the default (zero) trailing field
-    var scratch = 0;
-    if (nrows > 0) {
-        scratch = _pt_alloc(nrows * rsz_new);
-        # 1.16.2: checked (it was a memset through 0), with nothing yet changed.
-        if (scratch == 0) {
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return PATRA_ERR_IO;
-        }
-        memset(scratch, 0, nrows * rsz_new);
-    }
-    var buf = pg_alloc();
-    if (buf == 0) {
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_IO;
-    }
-    var cur = load64(entry + TBL_ROOT);
-    var written = 0;
-    # 1.14.0: `scratch` is sized from TBL_NROWS (the directory's count) but was
-    # filled from the DP_NROWS chain, with neither clamped. The 2026-08-18
-    # audit's S0-5 named this shape and the fix landed only on the scan path;
-    # both ALTER staging loops kept it. A directory count lower than the chain's
-    # real total — or a hostile DP_NROWS — overruns the heap buffer, and the
-    # statement still returns PATRA_OK. Clamp the per-page count to what the
-    # page can physically hold, and stop at the buffer's capacity.
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    while (cur != 0) {
-        # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-        # statement with its flock held. See tbl_drop in table.cyr.
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        var pn = _dp_nrows_clamped(buf, rsz_old);
-        for (var i = 0; i < pn; i = i + 1) {
-            if (written < nrows) {
-                memcpy(scratch + written * rsz_new,
-                  buf + DP_DATA + i * rsz_old, rsz_old);
-                written = written + 1;
-            }
-        }
-        cur = load64(buf + DP_NEXT);
-    }
-
-    # 1.16.2: the new data root, and the new index root, are allocated BEFORE
-    # anything is freed. They came after, unchecked: a refusal (ENOSPC
-    # extending the file, say) committed TBL_ROOT 0 over a table whose pages
-    # were already freed — the rows survived only in `scratch`, and the header
-    # then failed verification on every statement. Order matters for the
-    # early return: the root's buffer first (memory only); then the data root,
-    # which writes nothing when it comes off the free list (an extension writes
-    # past the on-disk page count, where nothing reads it); the index root last,
-    # because btree_create writes its page — once it has succeeded nothing
-    # here fails. So a refusal leaves the table and the on-disk free list as
-    # they were.
-    var ic = load64(schema + SCH_IDX_COL);
-    var ir_old = load64(schema + SCH_IDX_ROOT);
-    # A refusal must also give back what an allocation advanced in the
-    # in-memory header — inside a transaction, COMMIT writes that header as it
-    # is, and the abandoned page stayed counted (1.16.2 review).
-    var pc_snap = load64(hdr + HDR_PGCOUNT);
-    var fh_snap = load64(hdr + HDR_FREEHEAD);
-    var nbuf = pg_alloc();
-    var new_root = 0;
-    if (nbuf != 0) { new_root = page_alloc(fd, hdr); }
-    var bt_new = 0;
-    if (new_root != 0) {
-        if (ic >= 0) { bt_new = btree_create(fd, hdr); }
-    }
-    var root_ok = 1;
-    if (new_root == 0) { root_ok = 0; }
-    if (ic >= 0) { if (bt_new == 0) { root_ok = 0; } }
-    if (root_ok == 0) {
-        store64(hdr + HDR_PGCOUNT, pc_snap);
-        store64(hdr + HDR_FREEHEAD, fh_snap);
-        var rrc = PATRA_ERR_FULL;
-        if (nbuf == 0) { rrc = PATRA_ERR_IO; }
-        pg_free(nbuf);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return rrc;
-    }
-    # 1.17.0: the new data root is written now, before an old page is freed,
-    # and checked. It was written after the old pages were freed, unchecked:
-    # a failed write left the new root a free-list node, the rows were
-    # re-inserted onto it — its FP_NEXT read as a row count, garbage rows in
-    # front of them — and the old rows were gone. A failure gives back the two
-    # new pages (the reverse of the order they were taken) and leaves the table
-    # as it was.
-    page_init_data(nbuf);
-    var nrw = page_write(fd, new_root, nbuf);
-    pg_free(nbuf);
-    if (nrw != PATRA_OK) {
-        if (bt_new != 0) { page_free(fd, hdr, bt_new); }
-        page_free(fd, hdr, new_root);
-        _db_hdr_commit_moved(db, fd, hdr, pc_snap, fh_snap);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return nrw;
-    }
-
-    # 1.17.0: the new schema is written now too, before an old page is freed,
-    # and checked: the new column appended, the index (if any) at its new root.
-    # It was the statement's last write, unchecked, and a failure left every
-    # rebuilt data page in the new row layout under a schema describing the old
-    # one — the whole table read as garbage. Failing here leaves the table as
-    # it was; after this point a failure costs rows (reported), never the
-    # layout. The schema is written again at the end, for the index root the
-    # rebuild moves.
-    var soff = SCH_START + ncols_old * SCH_ENTRY_SZ;
-    memset(schema + soff, 0, SCH_ENTRY_SZ);
-    var cn = nc_len;
-    if (cn > SCH_CNAME_MAX - 1) { cn = SCH_CNAME_MAX - 1; }
-    memcpy(schema + soff + SCH_CNAME, nc_ptr, cn);
-    store8(schema + soff + SCH_CNAME + cn, 0);
-    store64(schema + soff + SCH_CTYPE, nc_type);
-    var ncols_new = ncols_old + 1;
-    store64(schema + SCH_NCOLS, ncols_new);
-    if (ic >= 0) { store64(schema + SCH_IDX_ROOT, bt_new); }
-    # 1.17.0: the named indexes are rebuilt after the rows, like the primary,
-    # so the schema written now names none of their trees (root 0) — their old
-    # trees are freed below with the primary's, and a failure part-way must not
-    # leave the schema naming free-list nodes. Their roots are kept to free.
-    var xold[64];
-    var nxo = 0;
-    var xin = _ix_nnamed(schema);
-    for (var xk = 1; xk <= xin; xk = xk + 1) {
-        var xra = _ix_root_at(schema, xk);
-        if (load64(xra) != 0) {
-            store64(&xold + nxo * 8, load64(xra));
-            nxo = nxo + 1;
-        }
-        store64(xra, 0);
-    }
-    var sw0 = page_write(fd, spg, schema);
-    if (sw0 != PATRA_OK) {
-        if (bt_new != 0) { page_free(fd, hdr, bt_new); }
-        page_free(fd, hdr, new_root);
-        _db_hdr_commit_moved(db, fd, hdr, pc_snap, fh_snap);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return sw0;
-    }
-
-    # Release old data pages. Invalidate the tail-page cache: this statement
-    # frees the old data pages and re-inserts within the SAME commit gen, so a
-    # stale same-gen cache entry could otherwise hit a just-freed page.
-    store64(db + DB_LP_IDX, 0 - 1);
-    cur = load64(entry + TBL_ROOT);
-    hops = 0;
-    while (cur != 0) {
-        # 1.14.0: bounded chain walk (locals reused — `var` is function-scoped
-        # in Cyrius, so re-declaring here is a compile error).
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        var nx = load64(buf + DP_NEXT);
-        page_free(fd, hdr, cur);
-        cur = nx;
-    }
-    pg_free(buf);
-
-    # Release B-tree root (internal/leaf pages leak — matches tbl_drop behavior)
-    if (ic >= 0) {
-        if (ir_old != 0) { btree_free_all(fd, hdr, ir_old); }
-    }
-    for (var xf = 0; xf < nxo; xf = xf + 1) { btree_free_all(fd, hdr, load64(&xold + xf * 8)); }
-
-    store64(entry + TBL_NCOLS, ncols_new);
-    store64(entry + TBL_ROOT, new_root);
-    store64(entry + TBL_NROWS, 0);
-
-    # Re-insert rows; each insert updates TBL_NROWS and the B-tree.
-    # 1.14.0: tbl_insert's return is checked. The guard above makes the
-    # geometry failure unreachable, but a page_alloc failure mid-rebuild is
-    # not, and silently dropping rows here is how the geometry bug destroyed
-    # tables while reporting success.
-    var reins_err = PATRA_OK;
-    var idx_err = 0;
-    for (var ri = 0; ri < nrows; ri = ri + 1) {
-        var rp = scratch + ri * rsz_new;
-        var tir = tbl_insert(fd, hdr, idx, rp, rsz_new, db + DB_LP_IDX);
-        if (tir != PATRA_OK) { if (reins_err == PATRA_OK) { reins_err = tir; } }
-        if (ic >= 0) {
-            var ir_now = load64(schema + SCH_IDX_ROOT);
-            # 1.16.2: only a row that was stored is indexed — a failed insert
-            # left the last ref naming the previous row, which got a second
-            # entry — and nothing more once the index has refused a row.
-            if (ir_now != 0 && tir == PATRA_OK && idx_err == 0) {
-                var ikey = _idx_key_from_row(schema, ncols_new, ic, rp);
-                var nr = btree_insert(fd, hdr, ir_now, ikey, _tbl_last_ref_get());
-                if (nr != ir_now) { store64(schema + SCH_IDX_ROOT, nr); }
-                if (_bt_err_get() != 0) { idx_err = 1; }
-            }
-        }
-    }
-    # 1.16.2: an index the rebuild could not complete is dropped, not left
-    # missing the rows it could not take — lookups trust it, and a scan answers
-    # correctly without it. The statement fails; CREATE INDEX rebuilds it.
-    # 1.17.0: the abandoned tree is freed only once the schema that stops
-    # naming it is written — freed first, a failed write left the schema naming
-    # free-list nodes as its index.
-    var dead_ir = 0;
-    if (idx_err != 0) {
-        dead_ir = load64(schema + SCH_IDX_ROOT);
-        store64(schema + SCH_IDX_COL, 0 - 1);
-        store64(schema + SCH_IDX_ROOT, 0);
-        if (reins_err == PATRA_OK) { reins_err = PATRA_ERR_IO; }
-    }
-
-    # 1.17.0: each named index, over the rows as they now stand. One that
-    # cannot be built keeps its entry with root 0 — unused, and rebuilt by
-    # CREATE INDEX of its name — and the statement fails.
-    var xnn = _ix_nnamed(schema);
-    var xberr = PATRA_OK;
-    for (var xb = 1; xb <= xnn; xb = xb + 1) {
-        var xbe = _ix_ent(schema, xb);
-        var xbc = load64(xbe + SCH_XIDX_COL);
-        var xroot = 0;
-        if (xbc >= 0) {
-            if (xbc < ncols_new) { xroot = _ix_build(fd, hdr, entry, schema, ncols_new, xbc, &xberr); }
-        }
-        store64(xbe + SCH_XIDX_ROOT, xroot);
-        if (xroot == 0) { if (reins_err == PATRA_OK) { reins_err = PATRA_ERR_IO; } }
-    }
-
-    var fsw = page_write(fd, spg, schema);
-    if (dead_ir != 0) { if (fsw == PATRA_OK) { btree_free_all(fd, hdr, dead_ir); } }
-    if (nrows > 0) { _pt_free(scratch); }
-    pg_free(schema);
-    var hc = _db_hdr_commit(db, fd, hdr);
-    _tx_unlock(db, fd);
-    # Report a partial rebuild rather than PATRA_OK. The schema change and the
-    # rows that did land are already committed — there is no undo here outside
-    # an explicit transaction — but the caller must not be told this worked.
-    if (reins_err != PATRA_OK) { return reins_err; }
-    return hc;
+    _pt_copy(ns, schema, PAGE_SIZE);
+    var ce = ns + SCH_START + ncols * SCH_ENTRY_SZ;
+    _pt_zero(ce, SCH_ENTRY_SZ);
+    _pt_copy(ce + SCH_CNAME, nc_ptr, nc_len);    # fits: the parser's _ident_fits
+    store64(ce + SCH_CTYPE, nc_type);
+    store64(ns + SCH_NCOLS, ncols + 1);
+    var rsz = row_compute_size(schema, ncols);
+    return _alter_rebuild(db, fd, hdr, idx, spg, schema, ns, rsz, rsz, 0 - 2);
 }
 
 # ALTER TABLE t DROP COLUMN name
-# Mirrors _exec_alter_add but skips the dropped column's bytes and adjusts
-# the index. If the dropped column WAS the indexed column, the index is
-# torn down. If the dropped column PRECEDES the indexed column in schema
-# order, SCH_IDX_COL shifts left by one. In all surviving-index cases the
-# B-tree is rebuilt because refs change with row rewriting.
+# Every row loses the column, and with it any BYTES / TEXT value it held. An
+# index on it goes — the primary, or a named one, whose place the later named
+# ones close up — and the column numbers past it, the AUTOINCREMENT marker's
+# included, move down by one.
 fn _exec_alter_drop_col(db): i64 {
     var fd = _db_fd(db);
     var hdr = _db_hdr(db);
@@ -1724,306 +1635,70 @@ fn _exec_alter_drop_col(db): i64 {
     var lk = _db_lock_ex(db);
     if (lk != PATRA_OK) { return lk; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
     var spg = 0;
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
+    var tor = _tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema);
     if (tor != PATRA_OK) { _tx_unlock(db, fd); return tor; }
-    var entry = _tbl_entry(hdr, idx);
-    var ncols_old = _sch_ncols_clamped(schema);
-    if (ncols_old <= 1) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_COLCOUNT;
-    }
+    var ncols = _sch_ncols_clamped(schema);
 
     var it = _spr() + PR_ITEMS;
-    var dc_ptr = load64(it + CR_NPTR);
-    var dc_len = load64(it + CR_NLEN);
-    var di = _wh_resolve_col(schema, ncols_old, dc_ptr, dc_len);
-    if (di < 0) {
+    var di = _wh_resolve_col(schema, ncols, load64(it + CR_NPTR), load64(it + CR_NLEN));
+    var no = PATRA_OK;
+    if (ncols <= 1) { no = PATRA_ERR_COLCOUNT; }
+    elif (di < 0) { no = PATRA_ERR_NOTFOUND; }
+    var ns = 0;
+    if (no == PATRA_OK) {
+        ns = pg_alloc();
+        if (ns == 0) { no = PATRA_ERR_IO; }
+    }
+    if (no != PATRA_OK) {
         pg_free(schema);
         _tx_unlock(db, fd);
-        return PATRA_ERR_NOTFOUND;
+        return no;
     }
 
-    var dctype = load64(schema + SCH_START + di * SCH_ENTRY_SZ + SCH_CTYPE);
-    var rsz_old = row_compute_size(schema, ncols_old);
-    var drop_off = row_field_offset(schema, ncols_old, di);
-    var drop_sz = row_col_size(dctype);
-    var rsz_new = rsz_old - drop_sz;
-    var post_sz = rsz_old - drop_off - drop_sz;
-    # 1.16.2: counted from the chain, as in _exec_alter_add.
-    var nrows = tbl_chain_rows(fd, hdr, idx, rsz_old);
-    if (nrows < 0) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_IO;
+    _pt_copy(ns, schema, PAGE_SIZE);
+    var ce = ns + SCH_START + di * SCH_ENTRY_SZ;
+    for (var ci = di + 1; ci < ncols; ci = ci + 1) {
+        _pt_copy(ce, ce + SCH_ENTRY_SZ, SCH_ENTRY_SZ);
+        ce = ce + SCH_ENTRY_SZ;
     }
+    _pt_zero(ce, SCH_ENTRY_SZ);
+    store64(ns + SCH_NCOLS, ncols - 1);
 
-    # Stage rows: copy pre-drop bytes then post-drop bytes. If the dropped
-    # column is a BLOB, free each row's chain first — those pages become
-    # orphans otherwise. Surviving BLOB columns keep their chains untouched;
-    # the ref bytes (page, length) are preserved by the memcpy-around-drop.
-    var scratch = 0;
-    if (nrows > 0) {
-        scratch = _pt_alloc(nrows * rsz_new);
-        # 1.16.2: checked (it was a memset through 0), with nothing yet changed.
-        if (scratch == 0) {
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return PATRA_ERR_IO;
-        }
-        memset(scratch, 0, nrows * rsz_new);
-    }
-    var buf = pg_alloc();
-    if (buf == 0) {
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return PATRA_ERR_IO;
-    }
-
-    # 1.16.2: the new data root and index root, before anything is freed — as
-    # in _exec_alter_add (see the comment there for the order), and here also
-    # before the staging loop below, which frees a dropped BYTES / TEXT
-    # column's chains as it goes. Recompute the index column first: torn down
-    # if it was the dropped one, shifted if it followed it.
-    var ic_old = load64(schema + SCH_IDX_COL);
-    var ir_old = load64(schema + SCH_IDX_ROOT);
-    var ic_new = 0 - 1;
-    if (ic_old >= 0) {
-        if (ic_old == di) { ic_new = 0 - 1; }
-        elif (ic_old > di) { ic_new = ic_old - 1; }
-        else { ic_new = ic_old; }
-    }
-    # A refusal must also give back what an allocation advanced in the
-    # in-memory header — inside a transaction, COMMIT writes that header as it
-    # is, and the abandoned page stayed counted (1.16.2 review).
-    var pc_snap = load64(hdr + HDR_PGCOUNT);
-    var fh_snap = load64(hdr + HDR_FREEHEAD);
-    var nbuf = pg_alloc();
-    var new_root = 0;
-    if (nbuf != 0) { new_root = page_alloc(fd, hdr); }
-    var bt_new = 0;
-    if (new_root != 0) {
-        if (ic_new >= 0) { bt_new = btree_create(fd, hdr); }
-    }
-    var root_ok = 1;
-    if (new_root == 0) { root_ok = 0; }
-    if (ic_new >= 0) { if (bt_new == 0) { root_ok = 0; } }
-    if (root_ok == 0) {
-        store64(hdr + HDR_PGCOUNT, pc_snap);
-        store64(hdr + HDR_FREEHEAD, fh_snap);
-        var rrc = PATRA_ERR_FULL;
-        if (nbuf == 0) { rrc = PATRA_ERR_IO; }
-        pg_free(nbuf);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return rrc;
-    }
-    # 1.17.0: the new data root is written now, before an old page is freed,
-    # and checked. It was written after the old pages were freed, unchecked:
-    # a failed write left the new root a free-list node, the rows were
-    # re-inserted onto it — its FP_NEXT read as a row count, garbage rows in
-    # front of them — and the old rows were gone. A failure gives back the two
-    # new pages (the reverse of the order they were taken) and leaves the table
-    # as it was.
-    page_init_data(nbuf);
-    var nrw = page_write(fd, new_root, nbuf);
-    pg_free(nbuf);
-    if (nrw != PATRA_OK) {
-        if (bt_new != 0) { page_free(fd, hdr, bt_new); }
-        page_free(fd, hdr, new_root);
-        _db_hdr_commit_moved(db, fd, hdr, pc_snap, fh_snap);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return nrw;
-    }
-
-    # 1.17.0: the new schema is written now, before the staging loop frees the
-    # dropped column's chains and before an old page is freed, and checked — as
-    # in _exec_alter_add, where the reason is given. The staging loop works
-    # from `drop_off` / `rsz_old`, taken from the schema before this.
-    var ncols_new = ncols_old - 1;
-    for (var sci = di; sci < ncols_new; sci = sci + 1) {
-        var dsoff = SCH_START + sci * SCH_ENTRY_SZ;
-        var ssoff = SCH_START + (sci + 1) * SCH_ENTRY_SZ;
-        memcpy(schema + dsoff, schema + ssoff, SCH_ENTRY_SZ);
-    }
-    memset(schema + SCH_START + ncols_new * SCH_ENTRY_SZ, 0, SCH_ENTRY_SZ);
-    store64(schema + SCH_NCOLS, ncols_new);
-    # The index column was recomputed above (ic_new).
-    store64(schema + SCH_IDX_COL, ic_new);
-    store64(schema + SCH_IDX_ROOT, 0);
-    if (ic_new >= 0) { store64(schema + SCH_IDX_ROOT, bt_new); }
-    # 1.17.0: the named indexes are rebuilt after the rows, like the primary,
-    # so the schema written now names none of their trees (root 0) — their old
-    # trees are freed below with the primary's, and a failure part-way must not
-    # leave the schema naming free-list nodes. Their roots are kept to free.
-    # DROP COLUMN takes out a named index on the dropped column, and moves
-    # the column numbers past it down by one, as it does the primary's.
-    var xold[64];
-    var nxo = 0;
-    var xin = _ix_nnamed(schema);
+    store64(ns + SCH_IDX_COL, _col_after_drop(load64(ns + SCH_IDX_COL), di));
+    var xin = _ix_nnamed(ns);
     var xout = 0;
     for (var xk = 1; xk <= xin; xk = xk + 1) {
-        var xe = _ix_ent(schema, xk);
-        if (load64(xe + SCH_XIDX_ROOT) != 0) {
-            store64(&xold + nxo * 8, load64(xe + SCH_XIDX_ROOT));
-            nxo = nxo + 1;
-        }
-        var xc = load64(xe + SCH_XIDX_COL);
-        if (xc != di) {
-            if (xc > di) { xc = xc - 1; }
+        var xe = _ix_ent(ns, xk);
+        var xc = _col_after_drop(load64(xe + SCH_XIDX_COL), di);
+        if (xc >= 0) {
             xout = xout + 1;
-            var xd = _ix_ent(schema, xout);
-            if (xd != xe) { memcpy(xd, xe, SCH_XIDX_SZ); }
-            store64(xd + SCH_XIDX_COL, xc);
-            store64(xd + SCH_XIDX_ROOT, 0);
+            if (xout != xk) { _pt_copy(_ix_ent(ns, xout), xe, SCH_XIDX_SZ); }
+            store64(_ix_ent(ns, xout) + SCH_XIDX_COL, xc);
         }
     }
-    for (var xz = xout + 1; xz <= xin; xz = xz + 1) { memset(_ix_ent(schema, xz), 0, SCH_XIDX_SZ); }
-    store64(schema + SCH_XIDX_N, xout);
-    var sw0 = page_write(fd, spg, schema);
-    if (sw0 != PATRA_OK) {
-        if (bt_new != 0) { page_free(fd, hdr, bt_new); }
-        page_free(fd, hdr, new_root);
-        _db_hdr_commit_moved(db, fd, hdr, pc_snap, fh_snap);
-        pg_free(buf);
-        if (scratch != 0) { _pt_free(scratch); }
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return sw0;
-    }
+    for (var xz = xout + 1; xz <= xin; xz = xz + 1) { _pt_zero(_ix_ent(ns, xz), SCH_XIDX_SZ); }
+    store64(ns + SCH_XIDX_N, xout);
+    # 1.17.1: the AUTOINCREMENT marker (column + 1, 0 = none) too. It stayed as
+    # it was, so it named whatever column took that place: with the marked
+    # column itself gone, an INSERT wrote the next id into its neighbour — the
+    # front of a STR, or the page number of a TEXT value, whose row then named
+    # another row's chain and freed it on DELETE.
+    store64(ns + SCH_AUTOINC_COL, _col_after_drop(load64(ns + SCH_AUTOINC_COL) - 1, di) + 1);
 
-    var cur = load64(entry + TBL_ROOT);
-    var written = 0;
-    var hops = 0;
-    var maxhops = load64(hdr + HDR_PGCOUNT);
-    if (maxhops < 1) { maxhops = 1; }
-    while (cur != 0) {
-        # 1.14.0: bounded chain walk — a cyclic DP_NEXT otherwise hangs this
-        # statement with its flock held. See tbl_drop in table.cyr.
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        # 1.14.0: clamped and capacity-bounded — see the matching comment in
-        # _exec_alter_add. The chain walk still frees every dropped BLOB chain
-        # even past the buffer's capacity, so bounding the copy cannot orphan
-        # pages; only the staging write is skipped.
-        var pn = _dp_nrows_clamped(buf, rsz_old);
-        for (var i = 0; i < pn; i = i + 1) {
-            var src = buf + DP_DATA + i * rsz_old;
-            if (_col_is_chain(dctype)) {
-                var dr_pg = row_read_bytes_page(src, drop_off);
-                if (dr_pg != 0) { _bytes_free_chain(fd, hdr, dr_pg); }
-            }
-            if (written < nrows) {
-                var dst = scratch + written * rsz_new;
-                if (drop_off > 0) { memcpy(dst, src, drop_off); }
-                if (post_sz > 0) {
-                    memcpy(dst + drop_off, src + drop_off + drop_sz, post_sz);
-                }
-                written = written + 1;
-            }
-        }
-        cur = load64(buf + DP_NEXT);
-    }
+    var off = row_field_offset(schema, ncols, di);
+    return _alter_rebuild(db, fd, hdr, idx, spg, schema, ns, off,
+      off + row_col_size(load64(schema + SCH_START + di * SCH_ENTRY_SZ + SCH_CTYPE)), di);
+}
 
-    # Release old data pages. Invalidate the tail-page cache: this statement
-    # frees the old data pages and re-inserts within the SAME commit gen, so a
-    # stale same-gen cache entry could otherwise hit a just-freed page.
-    store64(db + DB_LP_IDX, 0 - 1);
-    cur = load64(entry + TBL_ROOT);
-    hops = 0;
-    while (cur != 0) {
-        # 1.14.0: bounded chain walk (locals reused — `var` is function-scoped
-        # in Cyrius, so re-declaring here is a compile error).
-        hops = hops + 1;
-        if (hops > maxhops) { cur = 0; continue; }
-        page_read(fd, cur, buf);
-        var nx = load64(buf + DP_NEXT);
-        page_free(fd, hdr, cur);
-        cur = nx;
-    }
-    pg_free(buf);
-
-    # Release B-tree root (pre-existing tbl_drop pattern: internal/leaf pages leak)
-    if (ic_old >= 0) {
-        if (ir_old != 0) { btree_free_all(fd, hdr, ir_old); }
-    }
-    for (var xf = 0; xf < nxo; xf = xf + 1) { btree_free_all(fd, hdr, load64(&xold + xf * 8)); }
-
-    store64(entry + TBL_NCOLS, ncols_new);
-    store64(entry + TBL_ROOT, new_root);
-    store64(entry + TBL_NROWS, 0);
-
-    # Re-insert rows; each insert updates TBL_NROWS and the B-tree.
-    # 1.14.0: return checked, as in _exec_alter_add. DROP COLUMN only narrows a
-    # row so the page-geometry failure cannot arise here, but a page_alloc
-    # failure mid-rebuild can, and this loop has already freed the originals.
-    var reins_err2 = PATRA_OK;
-    var idx_err = 0;
-    for (var ri = 0; ri < nrows; ri = ri + 1) {
-        var rp = scratch + ri * rsz_new;
-        var tir2 = tbl_insert(fd, hdr, idx, rp, rsz_new, db + DB_LP_IDX);
-        if (tir2 != PATRA_OK) { if (reins_err2 == PATRA_OK) { reins_err2 = tir2; } }
-        if (ic_new >= 0) {
-            var ir_now = load64(schema + SCH_IDX_ROOT);
-            # 1.16.2: only a row that was stored is indexed — a failed insert
-            # left the last ref naming the previous row, which got a second
-            # entry — and nothing more once the index has refused a row.
-            if (ir_now != 0 && tir2 == PATRA_OK && idx_err == 0) {
-                var ikey = _idx_key_from_row(schema, ncols_new, ic_new, rp);
-                var nr = btree_insert(fd, hdr, ir_now, ikey, _tbl_last_ref_get());
-                if (nr != ir_now) { store64(schema + SCH_IDX_ROOT, nr); }
-                if (_bt_err_get() != 0) { idx_err = 1; }
-            }
-        }
-    }
-    # 1.16.2: an index the rebuild could not complete is dropped, not left
-    # missing the rows it could not take — lookups trust it, and a scan answers
-    # correctly without it. The statement fails; CREATE INDEX rebuilds it.
-    # 1.17.0: freed only once the schema stops naming it (see _exec_alter_add).
-    var dead_ir = 0;
-    if (idx_err != 0) {
-        dead_ir = load64(schema + SCH_IDX_ROOT);
-        store64(schema + SCH_IDX_COL, 0 - 1);
-        store64(schema + SCH_IDX_ROOT, 0);
-        if (reins_err2 == PATRA_OK) { reins_err2 = PATRA_ERR_IO; }
-    }
-
-    # 1.17.0: each named index, over the rows as they now stand. One that
-    # cannot be built keeps its entry with root 0 — unused, and rebuilt by
-    # CREATE INDEX of its name — and the statement fails.
-    var xnn = _ix_nnamed(schema);
-    var xberr = PATRA_OK;
-    for (var xb = 1; xb <= xnn; xb = xb + 1) {
-        var xbe = _ix_ent(schema, xb);
-        var xbc = load64(xbe + SCH_XIDX_COL);
-        var xroot = 0;
-        if (xbc >= 0) {
-            if (xbc < ncols_new) { xroot = _ix_build(fd, hdr, entry, schema, ncols_new, xbc, &xberr); }
-        }
-        store64(xbe + SCH_XIDX_ROOT, xroot);
-        if (xroot == 0) { if (reins_err2 == PATRA_OK) { reins_err2 = PATRA_ERR_IO; } }
-    }
-
-    var fsw = page_write(fd, spg, schema);
-    if (dead_ir != 0) { if (fsw == PATRA_OK) { btree_free_all(fd, hdr, dead_ir); } }
-    if (nrows > 0) { _pt_free(scratch); }
-    pg_free(schema);
-    var hc = _db_hdr_commit(db, fd, hdr);
-    _tx_unlock(db, fd);
-    if (reins_err2 != PATRA_OK) { return reins_err2; }
-    return hc;
+# Column number `c` once column `di` is gone: -1 if it was that one, or none.
+fn _col_after_drop(c, di): i64 {
+    if (c < 0) { return 0 - 1; }
+    if (c == di) { return 0 - 1; }
+    if (c > di) { return c - 1; }
+    return c;
 }
 
 # ── Exec: VACUUM ────────────────────
@@ -2042,25 +1717,23 @@ fn _exec_vacuum(db): i64 {
     var schema = 0;
     var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
     if (tor != PATRA_OK) { _tx_unlock(db, fd); return tor; }
-    var ic = load64(schema + SCH_IDX_COL);
-    var ir = load64(schema + SCH_IDX_ROOT);
 
-    if (ic >= 0) {
-        if (ir != 0) {
-            btree_compact(fd, hdr, ir);
-        }
-    }
-    # 1.17.0: and every named index. Compaction rewrites leaves in place, so no
-    # root moves and the schema page is not written.
+    # Every index. Compaction rewrites leaves in place, so no root moves and the
+    # schema page is not written. 1.17.1: a tree that could not be walked fails
+    # the VACUUM.
+    var verr = 0;
     var vn = _ix_slots(schema);
-    for (var vk = 1; vk < vn; vk = vk + 1) {
-        var vr = load64(_ix_root_at(schema, vk));
-        if (vr != 0) { btree_compact(fd, hdr, vr); }
+    for (var vk = 0; vk < vn; vk = vk + 1) {
+        if (_ix_col(schema, _sch_ncols_clamped(schema), vk) >= 0) {
+            btree_compact(fd, hdr, load64(_ix_root_at(schema, vk)));
+            if (_bt_err_get() != 0) { verr = 1; }
+        }
     }
     pg_free(schema);
     # 1.16.2: committed like every other write (synced in FULL mode, and
     # HDR_COMMITGEN moved so other processes' caches drop the compacted leaves).
     var hc = _db_hdr_commit(db, fd, hdr);
+    if (hc == PATRA_OK) { if (verr != 0) { hc = PATRA_ERR_IO; } }
     _tx_unlock(db, fd);
     return hc;
 }
@@ -2137,7 +1810,7 @@ fn _exec_create_index(db): i64 {
     # of space) returned with the schema still naming the old root, whose pages
     # were now free-list nodes the next allocation would hand out.
     var ir_prev = 0;
-    if (xslot == 0) { ir_prev = load64(schema + SCH_IDX_ROOT); }
+    if (xslot == 0) { if (load64(schema + SCH_IDX_COL) >= 0) { ir_prev = load64(schema + SCH_IDX_ROOT); } }
 
     # Create B-tree and populate with existing rows (1.17.0: _ix_build, shared
     # with the named form and ALTER). A refused build gives its tree back and
@@ -2145,7 +1818,12 @@ fn _exec_create_index(db): i64 {
     # the free list, and any it could not give back must not stay listed there
     # on disk.
     var berr = PATRA_OK;
-    var bt = _ix_build(fd, hdr, entry, schema, ncols, ci, &berr);
+    var bt = _ix_build(fd, hdr, load64(entry + TBL_ROOT), spg, load64(entry + TBL_NROWS), schema, ncols, ci, &berr);
+    # 1.17.1: and the tree is on disk before the schema page that names it.
+    if (bt != 0) {
+        berr = _db_barrier(db, fd);
+        if (berr != PATRA_OK) { btree_free_all(fd, hdr, bt); bt = 0; }
+    }
     if (bt == 0) {
         pg_free(schema);
         _db_hdr_commit(db, fd, hdr);
@@ -2164,13 +1842,7 @@ fn _exec_create_index(db): i64 {
         if (load32(hdr + HDR_VER) != PATRA_VER_XIDX) {
             store32(hdr + HDR_VER, PATRA_VER_XIDX);
             var vc = _db_hdr_commit(db, fd, hdr);
-            if (vc == PATRA_OK) {
-                if (load64(db + DB_TX) == 0) {
-                    if (load64(db + DB_SYNC_MODE) == PATRA_SYNC_BATCH) {
-                        if (_pt_fdatasync(fd) < 0) { vc = PATRA_ERR_IO; }
-                    }
-                }
-            }
+            if (vc == PATRA_OK) { vc = _db_sync_batch(db, fd); }
             if (vc != PATRA_OK) {
                 btree_free_all(fd, hdr, bt);
                 pg_free(schema);
@@ -2260,11 +1932,16 @@ fn _db_lock_ex(db): i64 {
     # Inside the handle's transaction the lock stays with the transaction; with
     # no lock acquired there is nothing to release. Either way, report rr.
     if (load64(db + DB_TX) != 0) { return rr; }
-    if (lk != 0) { return rr; }
+    if (lk != 0) {
+        # 1.17.1: a writer without its lock does not write (file.cyr
+        # _pt_lock_optional). It went ahead, beside whoever held it.
+        if (_pt_lock_optional() != 0) { return rr; }
+        return PATRA_ERR_IO;
+    }
     var rc = _db_recover_held(db, fd, hdr, rr);
     if (rc != PATRA_OK) { return rc; }
     if (load64(hdr + HDR_DBID) == 0) {
-        rc = _db_assign_id(fd, hdr);
+        rc = _db_assign_id(db, fd, hdr);
         # As in _db_recover_held: that sync covered the pending BATCH writes.
         if (rc != PATRA_OK) {
             if (load64(db + DB_BATCH_PENDING) != 0) { store64(db + DB_SYNC_ERR, 1); }
@@ -2281,7 +1958,7 @@ fn _db_lock_ex(db): i64 {
 # first writer statement (patra_begin included, before wal_start) now assigns
 # it, and registers the handle with the page cache, which an id of 0 kept it
 # out of. On failure the lock is released and the error returned.
-fn _db_assign_id(fd, hdr): i64 {
+fn _db_assign_id(db, fd, hdr): i64 {
     store64(hdr + HDR_DBID, _pt_rand64());
     if (patra_hdr_write_nosync(fd, hdr) != PATRA_OK) {
         store64(hdr + HDR_DBID, 0);
@@ -2291,7 +1968,7 @@ fn _db_assign_id(fd, hdr): i64 {
     # Registered once written, before the sync: every later read of the header
     # sees this id whether or not the sync succeeds, so a later statement does
     # not come back here, and a handle left unregistered would stay so.
-    pc_register(fd, load64(hdr + HDR_DBID));
+    pc_register(fd, load64(hdr + HDR_DBID), load64(db + DB_PATH));
     if (_pt_fdatasync(fd) < 0) {
         patra_unlock(fd);
         return PATRA_ERR_IO;
@@ -2311,7 +1988,10 @@ fn _db_lock_sh(db): i64 {
     var fd = _db_fd(db);
     var hdr = _db_hdr(db);
     if (load64(db + DB_TX) != 0) { return _pc_refresh(fd, hdr); }
-    if (patra_lock_sh(fd) != 0) { return _pc_refresh(fd, hdr); }
+    if (patra_lock_sh(fd) != 0) {
+        if (_pt_lock_optional() != 0) { return _pc_refresh(fd, hdr); }
+        return PATRA_ERR_IO;
+    }
     var rr = 0;
     if (wal_exists(load64(db + DB_PATH)) == 0) {
         # A reader's caller does not release the lock on failure: do it here.
@@ -2369,6 +2049,8 @@ fn patra_begin(db): i64 {
         patra_unlock(fd);
         return ws;
     }
+    # 1.17.1: pages this transaction adds to the file need no before-image.
+    wal_set_pgcount(fd, load64(_db_hdr(db) + HDR_PGCOUNT));
     store64(db + DB_TX, 1);
     return PATRA_OK;
 }
@@ -2394,14 +2076,16 @@ fn patra_commit(db): i64 {
     # evicted on their page_writes).
     var _tg = load64(_db_hdr(db) + HDR_COMMITGEN) + 1;
     store64(_db_hdr(db) + HDR_COMMITGEN, _tg);
-    _pc_set_gen(_tg);
+    _pc_set_gen(fd, _tg);
     # 1.16.2: both writes are checked. Neither was, so a header that failed to
     # reach the disk, or data pages whose sync failed, were reported as a
     # commit — and wal_commit then unlinked the WAL that could undo them. A
     # failure now undoes the transaction from that WAL and returns
     # PATRA_ERR_IO. If the rollback cannot finish either, it keeps the WAL and
     # the next statement on any handle replays it.
-    var cr = patra_hdr_write(fd, _db_hdr(db));
+    # 1.17.1: the header is written without a sync of its own — wal_commit syncs
+    # the same file before it lets go of the WAL, so it was synced twice.
+    var cr = patra_hdr_write_nosync(fd, _db_hdr(db));
     if (cr == PATRA_OK) { cr = wal_commit(fd, wpath); }
     if (cr != PATRA_OK) {
         patra_rollback(db);
@@ -2425,6 +2109,13 @@ fn patra_rollback(db): i64 {
     # modified pages, so a flush is belt-and-suspenders — but rollback is rare
     # and a stale cached page here would be a silent correctness hole, so flush.
     _pc_flush();
+    # 1.17.1: and the handle's tail-page cache goes. It names pages the
+    # transaction added, stamped with generations the restored header has
+    # rewound past — so once later statements brought HDR_COMMITGEN back up to
+    # the stamp, it was taken for current. The next INSERT into that table went
+    # to a page now free, or another table's: its row was lost, or written into
+    # the other table's schema page, and answered PATRA_OK.
+    store64(db + DB_LP_IDX, 0 - 1);
     # 1.16.2: the re-read is checked (it was not), and reported after the
     # restore's own status.
     var hr = _pc_refresh(_db_fd(db), _db_hdr(db));
@@ -2505,14 +2196,6 @@ fn _stmt_lock(db): i64 {
         if (load64(db + DB_TX) != 0) { return 0; }
     }
     _patra_lock();
-    return 0;
-}
-
-fn _stmt_unlock(db): i64 {
-    if (db != 0) {
-        if (load64(db + DB_TX) != 0) { return 0; }
-    }
-    _patra_unlock();
     return 0;
 }
 
@@ -2614,13 +2297,14 @@ fn _sql_has_dq(sql): i64 {
 
 fn _patra_exec_impl(db, sql): i64 {
     if (db == 0) { return PATRA_ERR_IO; }
+    if (sql == 0) { return PATRA_ERR_SYNTAX; }       # 1.17.1: it was read through
     # Escaped-quote path: tokenizing unescapes '' in place, so a non-owned SQL
     # buffer is copied first when a '' is present (prepare always owns its copy).
     if (_sql_has_dq(sql) == 0) { return _exec_parsed(db, sql); }
     var slen = strlen(sql);
     var sbuf = _pt_alloc(slen + 1);
     if (sbuf == 0) { return PATRA_ERR_IO; }      # 1.16.2: checked
-    memcpy(sbuf, sql, slen);
+    _pt_copy(sbuf, sql, slen);
     store8(sbuf + slen, 0);
     var er = _exec_parsed(db, sbuf);
     _pt_free(sbuf);
@@ -2635,18 +2319,23 @@ fn _exec_parsed(db, sql): i64 {
     # `?` placeholders require prepare + bind — they can't be executed directly.
     if (load64(_spr() + PR_NPARAMS) > 0) { return PATRA_ERR_PARAM; }
 
-    var stmt = load64(_spr() + PR_STMT);
-    if (stmt == STMT_CREATE) { return _exec_create(db); }
-    if (stmt == STMT_INSERT) { return _exec_insert(db); }
-    if (stmt == STMT_UPDATE) { return _exec_update(db); }
-    if (stmt == STMT_DELETE) { return _exec_delete(db); }
-    if (stmt == STMT_CREATE_INDEX) { return _exec_create_index(db); }
-    if (stmt == STMT_DROP) { return _exec_drop(db); }
-    if (stmt == STMT_VACUUM) { return _exec_vacuum(db); }
-    if (stmt == STMT_ALTER_ADD) { return _exec_alter_add(db); }
-    if (stmt == STMT_ALTER_RENAME_TBL) { return _exec_alter_rename_tbl(db); }
-    if (stmt == STMT_ALTER_RENAME_COL) { return _exec_alter_rename_col(db); }
-    if (stmt == STMT_ALTER_DROP_COL) { return _exec_alter_drop_col(db); }
+    return _exec_stmt(db);
+}
+
+# Run the write statement in this thread's parse buffer.
+fn _exec_stmt(db): i64 {
+    var st = load64(_spr() + PR_STMT);
+    if (st == STMT_INSERT) { return _exec_insert(db); }
+    if (st == STMT_UPDATE) { return _exec_update(db); }
+    if (st == STMT_DELETE) { return _exec_delete(db); }
+    if (st == STMT_CREATE) { return _exec_create(db); }
+    if (st == STMT_CREATE_INDEX) { return _exec_create_index(db); }
+    if (st == STMT_DROP) { return _exec_drop(db); }
+    if (st == STMT_VACUUM) { return _exec_vacuum(db); }
+    if (st == STMT_ALTER_ADD) { return _exec_alter_add(db); }
+    if (st == STMT_ALTER_RENAME_TBL) { return _exec_alter_rename_tbl(db); }
+    if (st == STMT_ALTER_RENAME_COL) { return _exec_alter_rename_col(db); }
+    if (st == STMT_ALTER_DROP_COL) { return _exec_alter_drop_col(db); }
     return PATRA_ERR_SYNTAX;
 }
 
@@ -2701,15 +2390,14 @@ fn _rs_field_off(rs, col): i64 {
     return off;
 }
 
-# Compare two rows on multiple ORDER BY columns. Returns >0 if a should come after b.
-fn _cmp_rows(rs, ra, rb, ob_idxs, ob_types, ob_dirs, obn): i64 {
+# Compare two rows on multiple ORDER BY columns. Returns >0 if a should come
+# after b. `ob_offs` holds each column's offset in a row (1.17.1: it held the
+# column, and every comparison added the offset up again).
+fn _cmp_rows(ra, rb, ob_offs, ob_types, ob_dirs, obn): i64 {
     for (var k = 0; k < obn; k = k + 1) {
-        var ci = load64(ob_idxs + k * 8);
-        var ct = load64(ob_types + k * 8);
-        var dr = load64(ob_dirs + k * 8);
-        var off = _rs_field_off(rs, ci);
+        var off = load64(ob_offs + k * 8);
         var c = 0;
-        if (ct == COL_INT) {
+        if (load64(ob_types + k * 8) == COL_INT) {
             var a = load64(ra + off);
             var b = load64(rb + off);
             if (a > b) { c = 1; }
@@ -2717,13 +2405,15 @@ fn _cmp_rows(rs, ra, rb, ob_idxs, ob_types, ob_dirs, obn): i64 {
         } else {
             c = _strcmp_nn(ra + off, rb + off);
         }
-        if (dr != 0) { c = 0 - c; }
-        if (c != 0) { return c; }
+        if (c != 0) {
+            if (load64(ob_dirs + k * 8) != 0) { return 0 - c; }
+            return c;
+        }
     }
     return 0;
 }
 
-fn _sort_result_multi(rs, ob_idxs, ob_types, ob_dirs, obn): i64 {
+fn _sort_result_multi(rs, ob_offs, ob_types, ob_dirs, obn): i64 {
     var data = load64(rs + RS_DATA);
     var rsz = load64(rs + RS_ROWSZ);
     var nrows = load64(rs + RS_NROWS);
@@ -2772,8 +2462,8 @@ fn _sort_result_multi(rs, ob_idxs, ob_types, ob_dirs, obn): i64 {
                 if (jj < rs_lo) { placed = 1; }
                 else {
                     var prev = load64(idx + jj * 8);
-                    if (_cmp_rows(rs, data + prev * rsz, data + cur * rsz,
-                        ob_idxs, ob_types, ob_dirs, obn) <= 0) { placed = 1; }
+                    if (_cmp_rows(data + prev * rsz, data + cur * rsz,
+                        ob_offs, ob_types, ob_dirs, obn) <= 0) { placed = 1; }
                     else {
                         store64(idx + (jj + 1) * 8, prev);
                         jj = jj - 1;
@@ -2804,8 +2494,8 @@ fn _sort_result_multi(rs, ob_idxs, ob_types, ob_dirs, obn): i64 {
                     else {
                         var ra = load64(idx + a * 8);
                         var rb = load64(idx + b * 8);
-                        if (_cmp_rows(rs, data + ra * rsz, data + rb * rsz,
-                            ob_idxs, ob_types, ob_dirs, obn) <= 0) { take_a = 1; }
+                        if (_cmp_rows(data + ra * rsz, data + rb * rsz,
+                            ob_offs, ob_types, ob_dirs, obn) <= 0) { take_a = 1; }
                     }
                 }
                 if (take_a == 1) { store64(buf + w * 8, load64(idx + a * 8)); a = a + 1; }
@@ -2839,9 +2529,9 @@ fn _sort_result_multi(rs, ob_idxs, ob_types, ob_dirs, obn): i64 {
             var j = load64(buf + i * 8);
             if (j == i) { cycling = 0; }
             else {
-                memcpy(tmp, data + i * rsz, rsz);
-                memcpy(data + i * rsz, data + j * rsz, rsz);
-                memcpy(data + j * rsz, tmp, rsz);
+                _pt_copy(tmp, data + i * rsz, rsz);
+                _pt_copy(data + i * rsz, data + j * rsz, rsz);
+                _pt_copy(data + j * rsz, tmp, rsz);
                 store64(buf + i * 8, load64(buf + j * 8));
                 store64(buf + j * 8, j);
             }
@@ -2881,6 +2571,7 @@ fn patra_query(db, sql): i64 {
 
 fn _patra_query_impl(db, sql): i64 {
     if (db == 0) { return 0; }
+    if (sql == 0) { return 0; }                      # 1.17.1: it was read through
     # See _patra_exec_impl: an escaped '' is unescaped in place, so a non-owned
     # buffer is copied first when one is present. The result set is materialized
     # inside _query_parsed (a WHERE literal is used only during the scan, never held
@@ -2889,7 +2580,7 @@ fn _patra_query_impl(db, sql): i64 {
     var slen = strlen(sql);
     var sbuf = _pt_alloc(slen + 1);
     if (sbuf == 0) { return 0; }                 # 1.16.2: checked
-    memcpy(sbuf, sql, slen);
+    _pt_copy(sbuf, sql, slen);
     store8(sbuf + slen, 0);
     var qrs = _query_parsed(db, sbuf);
     _pt_free(sbuf);
@@ -2987,44 +2678,155 @@ fn _rs_materialize(fd, hdr, rs): i64 {
     return PATRA_OK;
 }
 
-fn _idx_plan(fd, hdr, schema, ncols, nrows, refs): i64 {
-    var wn = load64(_spr() + PR_WHERE_N);
-    var wjoin_ok = 0;
-    if (wn == 1) { wjoin_ok = 1; }
-    elif (load64(_spr() + PR_WHERE_JOIN) == WH_AND) { wjoin_ok = 1; }
-    if (wjoin_ok == 0) { return 0 - 1; }
+# ── Index planning ────────────────────
 
-    # 1.17.0: every index slot, the primary first and then the named ones; the
-    # first whose column the WHERE constrains is used. It was the primary alone.
-    var cell[16];
-    var nslots = _ix_slots(schema);
-    var ir = 0;
-    var k = 0;
-    while (k < nslots) {
-        if (ir == 0) {
-            var ic = _ix_col(schema, ncols, k);
-            if (ic >= 0) {
-                if (_idx_range(schema, ic, &cell) != 0) { ir = load64(_ix_root_at(schema, k)); }
-            }
-        }
-        k = k + 1;
-    }
-    if (ir == 0) { return 0 - 1; }
-    var idx_lo = load64(&cell);
-    var idx_hi = load64(&cell + 8);
-    if (idx_lo > idx_hi) { return 0 - 1; }
+# The most refs a lookup may collect; past it the statement scans.
+enum PlanLim { IDX_PLAN_MAX = 1024; }
 
-    var nrefs = _bt_range(fd, hdr, ir, idx_lo, idx_hi, refs, 1024);
-    if (nrefs >= 1024) { return 0 - 1; }
-    if (nrefs >= 128) {
-        if (nrefs * 2 >= nrows) { return 0 - 1; }
-    }
-    return nrefs;
+# Is a lookup that found `n` refs worth following, in a table of `nrows`?
+fn _plan_ok(n, nrows): i64 {
+    if (n < 0) { return 0; }
+    if (n >= IDX_PLAN_MAX) { return 0; }
+    if (n >= 128) { if (n * 2 >= nrows) { return 0; } }
+    return 1;
 }
 
-# The key range the WHERE gives index column `ic`: (lo, hi) into the two words
-# at `cell`, and 1 — or 0 when no condition on `ic` narrows it. Split out of
-# _idx_plan at 1.17.0, which asks it of each index in turn.
+# What a plan promises about the rows its refs name (PlanInfo, filled by
+# _idx_plan): the indexed column's offset in a row, its type — or -1 for an OR,
+# each of whose rows meets the WHERE — and the key range.
+enum PiOff { PI_OFF = 0; PI_TYPE = 8; PI_LO = 16; PI_HI = 24; PI_SZ = 32; }
+
+# A plan's ref led to row `rp`, which does not meet the WHERE. Is it the row the
+# entry was filed for? 1 when not: its column is outside the range the index was
+# asked for. The index is then out of step with its rows — an autocommit
+# statement killed, or failed, between its page and its entries — and the caller
+# scans (1.17.1).
+#
+# Why this and _refs_dup are enough. An index may have entries too many, or
+# entries that name the slot their row has moved from, but every row has one
+# under its key (table.cyr, the order of a statement's writes). So a range holds
+# at least as many entries as the table has rows in it. If those entries are all
+# different and each leads to a row in the range, they are no more than those
+# rows, either: they lead to every one of them, once.
+fn _plan_stale(pi, rp): i64 {
+    var ty = load64(pi + PI_TYPE);
+    if (ty < 0) { return 1; }
+    var v = 0;
+    if (ty == COL_INT) { v = load64(rp + load64(pi + PI_OFF)); }
+    else { v = _str_hash64(rp + load64(pi + PI_OFF), COL_STR_SZ); }
+    if (v < load64(pi + PI_LO)) { return 1; }
+    if (v > load64(pi + PI_HI)) { return 1; }
+    return 0;
+}
+
+# Do two of the `n` refs at `refs` (tombstones apart) name one row? 1 yes — one
+# of them has outlived its row, and led to another that meets the same range —
+# 0 no, or 1 as well when it cannot be told for want of memory.
+fn _refs_dup(refs, n): i64 {
+    if (n < 2) { return 0; }
+    var cap = 16;
+    while (cap < n * 2) { cap = cap * 2; }
+    var small[128];
+    var set = &small;
+    if (cap > 16) { set = _pt_alloc(cap * 8); }
+    if (set == 0) { return 1; }
+    _pt_zero(set, cap * 8);
+    var dup = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        var ref = load64(refs + i * 8);
+        if (ref != (0 - 1) && dup == 0) {
+            var h = ((ref * 2654435761) >> 12) & (cap - 1);
+            while (load64(set + h * 8) != 0 && load64(set + h * 8) != ref) { h = (h + 1) & (cap - 1); }
+            if (load64(set + h * 8) == ref) { dup = 1; }
+            store64(set + h * 8, ref);
+        }
+    }
+    if (cap > 16) { _pt_free(set); }
+    return dup;
+}
+
+# The refs of every row the WHERE can match, into `refs` (IDX_PLAN_MAX words),
+# and their count — or -1 when no index narrows it enough and the caller must
+# scan. Tombstones (-1) are among them. Each ref's row must still be tested:
+# a STR key is a hash, and the other conditions of an AND are not looked at.
+# `pi` gets what is known of them (PlanInfo).
+#
+# 1.17.1: of the indexes whose columns the WHERE constrains, one it compares for
+# equality is tried before one it bounds, and the next is tried when one
+# declines. The first slot named was the only one tried, so a wide range on the
+# primary hid an equality on a named column and the query scanned (roadmap,
+# 1.17.0 review).
+fn _idx_plan(fd, hdr, schema, ncols, nrows, refs, pi): i64 {
+    var wn = load64(_spr() + PR_WHERE_N);
+    if (wn < 1) { return 0 - 1; }
+    if (wn > 1) {
+        if (load64(_spr() + PR_WHERE_JOIN) != WH_AND) {
+            store64(pi + PI_TYPE, 0 - 1);
+            return _idx_plan_or(fd, hdr, schema, ncols, nrows, refs);
+        }
+    }
+    var cell[16];
+    var nslots = _ix_slots(schema);
+    for (var want = 2; want > 0; want = want - 1) {
+        for (var k = 0; k < nslots; k = k + 1) {
+            var ic = _ix_col(schema, ncols, k);
+            if (ic >= 0) {
+                if (_idx_range(schema, ic, &cell) == want) {
+                    var lo = load64(&cell);
+                    var hi = load64(&cell + 8);
+                    if (lo > hi) { return 0; }      # no value is in an empty range
+                    var n = _bt_range(fd, hdr, load64(_ix_root_at(schema, k)), lo, hi, refs, IDX_PLAN_MAX);
+                    if (_plan_ok(n, nrows) != 0) {
+                        if (_refs_dup(refs, n) != 0) { return 0 - 1; }
+                        store64(pi + PI_OFF, row_field_offset(schema, ncols, ic));
+                        store64(pi + PI_TYPE, load64(schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CTYPE));
+                        store64(pi + PI_LO, lo);
+                        store64(pi + PI_HI, hi);
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+# _idx_plan for an OR (1.17.1): every condition must be `=` on an indexed
+# column, and the refs are those of each. It was a scan. sit joins 24 paths to a
+# DELETE this way. (request 2026-10-30, from sit 1.13.0) Two refs that are the
+# same are a row two of the conditions match, or an entry that outlived its row
+# (_refs_dup); the two cannot be told apart here, and either way a scan counts
+# each row once.
+fn _idx_plan_or(fd, hdr, schema, ncols, nrows, refs): i64 {
+    var wn = load64(_spr() + PR_WHERE_N);
+    var nslots = _ix_slots(schema);
+    var n = 0;
+    for (var i = 0; i < wn; i = i + 1) {
+        var cond = _spr() + PR_WHERE + i * WH_ENTRY_SZ;
+        if (load64(cond + WH_CMP_OP) != CMP_EQ) { return 0 - 1; }
+        var ci = _wh_resolve_col(schema, ncols, load64(cond + WH_COL_PTR), load64(cond + WH_COL_LEN));
+        if (ci < 0) { return 0 - 1; }
+        var root = 0;
+        for (var k = 0; k < nslots; k = k + 1) {
+            if (root == 0) { if (_ix_col(schema, ncols, k) == ci) { root = load64(_ix_root_at(schema, k)); } }
+        }
+        if (root == 0) { return 0 - 1; }
+        var key = load64(cond + WH_INT_VAL);
+        if (load64(cond + WH_VAL_TYPE) == COL_STR) {
+            key = _str_hash64(load64(cond + WH_STR_PTR), load64(cond + WH_STR_LEN));
+        }
+        var m = _bt_range(fd, hdr, root, key, key, refs + n * 8, IDX_PLAN_MAX - n);
+        if (m < 0) { return 0 - 1; }
+        n = n + m;
+        if (_plan_ok(n, nrows) == 0) { return 0 - 1; }
+    }
+    if (_refs_dup(refs, n) != 0) { return 0 - 1; }
+    return n;
+}
+
+# The key range an AND's conditions give index column `ic`: (lo, hi) into the two
+# words at `cell`, and 2 when one of them is an equality, 1 when they only bound
+# it, 0 when none narrows it.
 fn _idx_range(schema, ic, cell): i64 {
     var wn = load64(_spr() + PR_WHERE_N);
     var icn = schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CNAME;
@@ -3032,60 +2834,52 @@ fn _idx_range(schema, ic, cell): i64 {
     # Full i64 range, not +/-2^62. The old sentinels silently excluded every
     # indexed key outside +/-4611686018427387904, so an indexed range query and
     # a plain scan of the same predicate disagreed. (audit 2026-08-18 S2-1)
-    var idx_lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
-    var idx_hi = 0x7FFFFFFFFFFFFFFF;
-    var idx_found = 0;
-    # Indexed col is INT or STR (post-1.7.1). STR keys are
-    # hashed, so only equality narrows the range; range ops
-    # over hashed keys would be meaningless. INT keys keep the
-    # full equality + range range. The where_eval re-check
-    # downstream byte-compares STR values, filtering any hash
-    # collisions correctly.
-    var ictype_eq = load64(schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CTYPE);
+    var lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    var hi = 0x7FFFFFFFFFFFFFFF;
+    var found = 0;
+    # Indexed col is INT or STR (post-1.7.1). STR keys are hashed, so only
+    # equality narrows the range; INT keys take equality and bounds. The
+    # where_eval re-check downstream compares the values themselves, filtering
+    # any hash collisions correctly. `!=` and LIKE narrow nothing (1.17.1: `!=`
+    # counted as a condition on the column, over the full range).
+    var ct = load64(schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CTYPE);
     for (var wi = 0; wi < wn; wi = wi + 1) {
         var cond = _spr() + PR_WHERE + wi * WH_ENTRY_SZ;
-        var cptr = load64(cond + WH_COL_PTR);
-        var clen = load64(cond + WH_COL_LEN);
-        if (clen == icnl) {
-            if (memeq(cptr, icn, clen)) {
-                if (load64(cond + WH_VAL_TYPE) == COL_INT) {
-                    if (ictype_eq == COL_INT) {
-                        var op = load64(cond + WH_CMP_OP);
-                        var v = load64(cond + WH_INT_VAL);
-                        idx_found = 1;
-                        if (op == CMP_EQ)  { idx_lo = v; idx_hi = v; }
-                        elif (op == CMP_GT)  {
-                            # v == i64 max: nothing is greater. Leave
-                            # an empty range; _idx_plan then declines
-                            # and the scan filters correctly.
-                            if (v == 0x7FFFFFFFFFFFFFFF) { idx_lo = 1; idx_hi = 0; }
-                            elif (v + 1 > idx_lo) { idx_lo = v + 1; }
-                        }
-                        elif (op == CMP_GTE) { if (v > idx_lo) { idx_lo = v; } }
-                        elif (op == CMP_LT)  {
-                            # v == i64 min: nothing is less.
-                            if (v == 0 - 0x7FFFFFFFFFFFFFFF - 1) { idx_lo = 1; idx_hi = 0; }
-                            elif (v - 1 < idx_hi) { idx_hi = v - 1; }
-                        }
-                        elif (op == CMP_LTE) { if (v < idx_hi) { idx_hi = v; } }
-                    }
-                } elif (load64(cond + WH_VAL_TYPE) == COL_STR) {
-                    if (ictype_eq == COL_STR) {
-                        if (load64(cond + WH_CMP_OP) == CMP_EQ) {
-                            var hk = _str_hash64(load64(cond + WH_STR_PTR),
-                              load64(cond + WH_STR_LEN));
-                            idx_lo = hk;
-                            idx_hi = hk;
-                            idx_found = 1;
-                        }
-                    }
-                }
+        var mine = 0;
+        if (load64(cond + WH_COL_LEN) == icnl) {
+            if (memeq(load64(cond + WH_COL_PTR), icn, icnl)) {
+                if (load64(cond + WH_VAL_TYPE) == ct) { mine = 1; }
+            }
+        }
+        if (mine != 0) {
+            var op = load64(cond + WH_CMP_OP);
+            if (op == CMP_EQ) {
+                var v = load64(cond + WH_INT_VAL);
+                if (ct == COL_STR) { v = _str_hash64(load64(cond + WH_STR_PTR), load64(cond + WH_STR_LEN)); }
+                lo = v;
+                hi = v;
+                found = 2;
+            } elif (ct == COL_INT && found < 2) {
+                # Once an equality has fixed the key, a bound cannot narrow it.
+                var b = load64(cond + WH_INT_VAL);
+                if (op == CMP_GT) {
+                    # b == i64 max: nothing is greater — an empty range.
+                    if (b == 0x7FFFFFFFFFFFFFFF) { store64(cell, 1); store64(cell + 8, 0); return 1; }
+                    if (b + 1 > lo) { lo = b + 1; }
+                    found = 1;
+                } elif (op == CMP_GTE) { if (b > lo) { lo = b; } found = 1; }
+                elif (op == CMP_LT) {
+                    # b == i64 min: nothing is less.
+                    if (b == 0 - 0x7FFFFFFFFFFFFFFF - 1) { store64(cell, 1); store64(cell + 8, 0); return 1; }
+                    if (b - 1 < hi) { hi = b - 1; }
+                    found = 1;
+                } elif (op == CMP_LTE) { if (b < hi) { hi = b; } found = 1; }
             }
         }
     }
-    store64(cell, idx_lo);
-    store64(cell + 8, idx_hi);
-    return idx_found;
+    store64(cell, lo);
+    store64(cell + 8, hi);
+    return found;
 }
 
 # ── Ordered index walk (1.17.0) ────────────────────
@@ -3111,7 +2905,10 @@ enum OwOff {
     OW_SCHEMA = 0; OW_NCOLS = 8; OW_RSZ = 16; OW_LIM = 24;
     OW_REFS = 32; OW_CAP = 40; OW_N = 48; OW_LASTK = 56;
     OW_DONE = 64; OW_FAIL = 72; OW_RBUF = 80; OW_LPG = 88;
-    OW_BUDGET = 96; OW_DESC = 104; OW_COFF = 112; OW_SZ = 120;
+    OW_BUDGET = 96; OW_DESC = 104; OW_COFF = 112;
+    OW_PR = 120;        # the parse result whose WHERE a row must meet, 0 = none
+    OW_OWNER = 128;     # the table's schema page
+    OW_SZ = 136;
 }
 
 fn _ow_spend(ctx): i64 {
@@ -3135,16 +2932,17 @@ fn _ow_entry(fd, hdr, ctx, key, ref): i64 {
     var rpg = _bt_ref_pg(ref);
     if (rpg != load64(ctx + OW_LPG)) {
         if (_ow_spend(ctx) == 0) { return 0; }
-        # Checked read: a ref off a malformed index can name any page. Such a
-        # ref is skipped, as the equality plan's fill skips it.
-        if (page_read_checked(fd, hdr, rpg, rbuf) != PATRA_OK) {
-            store64(ctx + OW_LPG, 0 - 1);
-            return 0;
-        }
+        # A ref off a malformed or outdated index can name any page. 1.17.1: one
+        # that is not this table's gives the walk up, as a key out of step
+        # below does; it was skipped, and its row with it.
+        store64(ctx + OW_LPG, 0 - 1);
+        var ok = 0;
+        if (page_read_checked(fd, hdr, rpg, rbuf) == PATRA_OK) { ok = _dp_owned(rbuf, load64(ctx + OW_OWNER)); }
+        if (ok == 0) { store64(ctx + OW_FAIL, 1); return 0; }
         store64(ctx + OW_LPG, rpg);
     }
     var rp = _bt_row_ptr(rbuf, _bt_ref_slot(ref), rsz);
-    if (rp == 0) { return 0; }
+    if (rp == 0) { store64(ctx + OW_FAIL, 1); return 0; }
     # The walk's stop rule trusts the index's keys, so it checks them: a row
     # whose column does not hold the key its entry is filed under means the
     # index is out of step with the rows — an autocommit UPDATE or DELETE whose
@@ -3154,13 +2952,14 @@ fn _ow_entry(fd, hdr, ctx, key, ref): i64 {
         store64(ctx + OW_FAIL, 1);
         return 0;
     }
-    if (where_eval(rp, load64(ctx + OW_SCHEMA), load64(ctx + OW_NCOLS), _spr()) == 0) { return 0; }
+    var pr = load64(ctx + OW_PR);
+    if (pr != 0) { if (where_eval(rp, load64(ctx + OW_SCHEMA), load64(ctx + OW_NCOLS), pr) == 0) { return 0; } }
     var cap = load64(ctx + OW_CAP);
     var refs = load64(ctx + OW_REFS);
     if (n >= cap) {
         var nrefs = _pt_alloc(cap * 2 * 8);
         if (nrefs == 0) { store64(ctx + OW_FAIL, 1); return 0; }
-        memcpy(nrefs, refs, cap * 8);
+        _pt_copy(nrefs, refs, cap * 8);
         _pt_free(refs);
         refs = nrefs;
         store64(ctx + OW_REFS, nrefs);
@@ -3175,21 +2974,20 @@ fn _ow_entry(fd, hdr, ctx, key, ref): i64 {
 # In-order walk of the subtree at `pg`, ascending or descending (OW_DESC). A
 # B+ tree's children in order hold non-decreasing keys, duplicates spanning a
 # split included, so this visits every entry once, in key order.
-fn _ow_walk(fd, hdr, pg, ctx, depth): i64 {
+fn _ow_walk(fd, hdr, pg, ctx, depth, own): i64 {
     if (load64(ctx + OW_DONE) != 0) { return 0; }
     if (load64(ctx + OW_FAIL) != 0) { return 0; }
     if (depth >= BT_MAX_DEPTH) { store64(ctx + OW_FAIL, 1); return 0; }
     if (_ow_spend(ctx) == 0) { return 0; }
     var buf = pg_alloc();
     if (buf == 0) { store64(ctx + OW_FAIL, 1); return 0; }
-    if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) {
+    if (_bt_load(fd, hdr, pg, buf, own) != PATRA_OK) {
         pg_free(buf);
         store64(ctx + OW_FAIL, 1);
         return 0;
     }
+    if (depth == 0) { own = load32(buf + BT_OWNER); }
     var nk = load64(buf + BT_NKEYS);
-    if (nk > BT_MAX_KEYS) { nk = BT_MAX_KEYS; }
-    if (nk < 0) { nk = 0; }
     var desc = load64(ctx + OW_DESC);
     var at = 0;
     if (load64(buf + BT_LEAF) != 0) {
@@ -3206,17 +3004,53 @@ fn _ow_walk(fd, hdr, pg, ctx, depth): i64 {
         for (var c = 0; c <= nk; c = c + 1) {
             at = c;
             if (desc != 0) { at = nk - c; }
-            _ow_walk(fd, hdr, load64(buf + BT_VALS + at * 8), ctx, depth + 1);
+            _ow_walk(fd, hdr, load64(buf + BT_VALS + at * 8), ctx, depth + 1, own);
         }
     }
     pg_free(buf);
     return 0;
 }
 
+# Walk the index at `root` over the INT column at row offset `coff`, downwards
+# when `desc`, and collect the refs of the first `lim` rows that meet `pr`'s
+# WHERE (0 = any row) with those tied with the last. `ctx` is OW_SZ bytes. The
+# count, with the refs at OW_REFS (the caller frees them) and the last one's key
+# at OW_LASTK — or -1 when the walk gave up: more than `budget` pages read, or an
+# index that does not agree with the rows.
+fn _ow_run(fd, hdr, ctx, root, schema, ncols, rsz, owner, coff, pr, lim, desc, budget): i64 {
+    _pt_zero(ctx, OW_SZ);
+    var cap = 64;
+    if (lim + 16 > cap) { if (lim < 1048576) { cap = lim + 16; } }
+    var refs = _pt_alloc(cap * 8);
+    var rbuf = pg_alloc();
+    if (refs == 0) { pg_free(rbuf); return 0 - 1; }
+    if (rbuf == 0) { _pt_free(refs); return 0 - 1; }
+    store64(ctx + OW_SCHEMA, schema);
+    store64(ctx + OW_NCOLS, ncols);
+    store64(ctx + OW_RSZ, rsz);
+    store64(ctx + OW_LIM, lim);
+    store64(ctx + OW_REFS, refs);
+    store64(ctx + OW_CAP, cap);
+    store64(ctx + OW_RBUF, rbuf);
+    store64(ctx + OW_LPG, 0 - 1);
+    store64(ctx + OW_BUDGET, budget);
+    store64(ctx + OW_COFF, coff);
+    store64(ctx + OW_PR, pr);
+    store64(ctx + OW_OWNER, owner);
+    store64(ctx + OW_DESC, desc);
+    _ow_walk(fd, hdr, root, ctx, 0, 0);
+    pg_free(rbuf);
+    if (load64(ctx + OW_FAIL) != 0) {
+        _pt_free(load64(ctx + OW_REFS));
+        return 0 - 1;
+    }
+    return load64(ctx + OW_N);
+}
+
 # The ordered plan: the refs of the rows to fetch, in index order, into a
 # buffer stored at `out` (the caller frees it), and their count — or -1 when
 # the query does not have this shape, or the walk gave up (the caller scans).
-fn _ord_plan(fd, hdr, schema, ncols, nrows, rsz, out): i64 {
+fn _ord_plan(fd, hdr, owner, schema, ncols, nrows, rsz, out): i64 {
     if (load64(_spr() + PR_ORDERBY_N) < 1) { return 0 - 1; }
     var lim = _pr_limit();
     if (lim < 0) { return 0 - 1; }
@@ -3237,42 +3071,25 @@ fn _ord_plan(fd, hdr, schema, ncols, nrows, rsz, out): i64 {
 
     # Half a scan's pages: TBL_NROWS over the rows a page holds, halved. A
     # count that reads low only makes the walk give up sooner.
-    var per = (PAGE_SIZE - DP_DATA) / rsz;
+    var per = _dp_pcap(rsz);
     if (per < 1) { per = 1; }
-    var nr = nrows;
-    if (nr < 0) { nr = 0; }
-    var budget = (nr / per + 1) / 2 + 32;
+    var budget = (nrows / per + 1) / 2 + 32;
 
-    var ctx[120];                    # OwOff (OW_SZ)
-    memset(&ctx, 0, OW_SZ);
-    var cap = 64;
-    if (lim + 16 > cap) {
-        if (lim < 1048576) { cap = lim + 16; }
-    }
-    var refs = _pt_alloc(cap * 8);
-    var rbuf = pg_alloc();
-    if (refs == 0) { pg_free(rbuf); return 0 - 1; }
-    if (rbuf == 0) { _pt_free(refs); return 0 - 1; }
-    store64(&ctx + OW_SCHEMA, schema);
-    store64(&ctx + OW_NCOLS, ncols);
-    store64(&ctx + OW_RSZ, rsz);
-    store64(&ctx + OW_LIM, lim);
-    store64(&ctx + OW_REFS, refs);
-    store64(&ctx + OW_CAP, cap);
-    store64(&ctx + OW_RBUF, rbuf);
-    store64(&ctx + OW_LPG, 0 - 1);
-    store64(&ctx + OW_BUDGET, budget);
-    store64(&ctx + OW_COFF, row_field_offset(schema, ncols, oc));
-    if (load64(ob + OB_DIR) != 0) { store64(&ctx + OW_DESC, 1); }
-    _ow_walk(fd, hdr, root, &ctx, 0);
-    pg_free(rbuf);
-    refs = load64(&ctx + OW_REFS);
-    if (load64(&ctx + OW_FAIL) != 0) {
-        _pt_free(refs);
-        return 0 - 1;
-    }
-    store64(out, refs);
-    return load64(&ctx + OW_N);
+    var ctx[136];                    # OwOff (OW_SZ)
+    var n = _ow_run(fd, hdr, &ctx, root, schema, ncols, rsz, owner,
+      row_field_offset(schema, ncols, oc), _spr(), lim, load64(ob + OB_DIR), budget);
+    if (n >= 0) { store64(out, load64(&ctx + OW_REFS)); }
+    return n;
+}
+
+# ── Running a SELECT ────────────────────
+
+# Everything _patra_query_exec's steps need, gathered once per query.
+enum QOff {
+    Q_FD = 0; Q_HDR = 8; Q_IDX = 16; Q_SCHEMA = 24; Q_NCOLS = 32;
+    Q_RSZ = 40; Q_NROWS = 48; Q_OWNER = 56;
+    Q_PI = 64;          # the lookup's PlanInfo, PI_SZ bytes
+    Q_SZ = 96;
 }
 
 fn _patra_query_exec(db): i64 {
@@ -3284,440 +3101,418 @@ fn _patra_query_exec(db): i64 {
     # returned verbatim. That includes a WAL replay that could not complete.
     if (_db_lock_sh(db) != PATRA_OK) { return 0; }
 
-    var tname = load64(_spr() + PR_TNAME);
-    var tnlen = load64(_spr() + PR_TNLEN);
     var idx = 0;
-    var spg = 0;             # out-param only; this path never rewrites the schema
+    var spg = 0;
     var schema = 0;
-    var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
-    if (tor != PATRA_OK) {
+    if (_tbl_open(fd, hdr, load64(_spr() + PR_TNAME), load64(_spr() + PR_TNLEN), &idx, &spg, &schema) != PATRA_OK) {
         _tx_unlock(db, fd);
         return 0;
     }
 
-    var entry = _tbl_entry(hdr, idx);
-    # 1.14.1: take the column count from the SCHEMA page, as the other nine
-    # sites do. This was the only site reading `entry + TBL_NCOLS`, so it sized
-    # the row from the table directory while reading the column entries from
-    # the schema page — two independent on-disk copies. They are written in
-    # lockstep (tbl_create and both ALTER paths update both), so they agree on
-    # any healthy file; a file where they disagree gave this path a row size
-    # that did not match the layout it then read with.
+    # 1.14.1: the column count comes from the SCHEMA page, as everywhere. This
+    # was the one site reading `entry + TBL_NCOLS`, so it sized the row from the
+    # table directory while reading the column entries from the schema page.
+    var q[96];                               # QOff (Q_SZ)
     var ncols = _sch_ncols_clamped(schema);
-    var nrows = load64(entry + TBL_NROWS);
-    var rsz = row_compute_size(schema, ncols);
+    store64(&q + Q_FD, fd);
+    store64(&q + Q_HDR, hdr);
+    store64(&q + Q_IDX, idx);
+    store64(&q + Q_SCHEMA, schema);
+    store64(&q + Q_NCOLS, ncols);
+    store64(&q + Q_RSZ, row_compute_size(schema, ncols));
+    store64(&q + Q_NROWS, load64(_tbl_entry(hdr, idx) + TBL_NROWS));
+    store64(&q + Q_OWNER, spg);
 
     # Type-check the WHERE before scanning. where_eval runs per row and has no
     # error channel, so a mismatch used to surface as a confidently wrong empty
-    # result. (audit 2026-08-18 S2-7)
-    if (where_validate_types(schema, ncols, _spr()) != PATRA_OK) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return 0;
-    }
-
-    # ORDER BY must name comparable columns of the table, checked before the
-    # scan for aggregate and row queries alike (1.16.0).
-    if (_ob_validate(schema, ncols) != PATRA_OK) {
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return 0;
-    }
-
-    # Check for aggregate query
-    var agg = load64(_spr() + PR_AGG_TYPE);
-    if (agg != AGG_NONE) {
-        # Compute aggregate over matching rows
-        var agg_val = 0;
-        var agg_count = 0;
-        var agg_init = 0;
-        var agg_off = 0;
-        if (agg != AGG_COUNT) {
-            var aci = _wh_resolve_col(schema, ncols,
-              load64(_spr() + PR_AGG_COL_PTR), load64(_spr() + PR_AGG_COL_LEN));
-            if (aci < 0) { pg_free(schema); _tx_unlock(db, fd); return 0; }
-            # 1.16.0: SUM / MIN / MAX are integer aggregates, so the column must
-            # be INT. Any other column was summed as the first 8 bytes of its
-            # field: a STR's leading characters, and for TEXT / BYTES the
-            # chain's PAGE NUMBER — internal storage handed back as a result.
-            var act = load64(schema + SCH_START + aci * SCH_ENTRY_SZ + SCH_CTYPE);
-            if (act != COL_INT) { pg_free(schema); _tx_unlock(db, fd); return 0; }
-            agg_off = row_field_offset(schema, ncols, aci);
+    # result. (audit 2026-08-18 S2-7) ORDER BY must name comparable columns of
+    # the table, for aggregate and row queries alike (1.16.0).
+    var rs = 0;
+    if (where_validate_types(schema, ncols, _spr()) == PATRA_OK) {
+        if (_ob_validate(schema, ncols) == PATRA_OK) {
+            if (load64(_spr() + PR_AGG_TYPE) != AGG_NONE) { rs = _query_agg(&q); }
+            else { rs = _query_rows(&q); }
         }
+    }
+    pg_free(schema);
+    # The shared flock is held to here — past ORDER BY, LIMIT and projection, to
+    # the end of _rs_materialize's snapshot. TEXT / BYTES payloads must be read
+    # under it, and the steps between are all in memory.
+    _tx_unlock(db, fd);
+    return rs;
+}
 
-        var acur = load64(entry + TBL_ROOT);
-        var abuf = pg_alloc();
-        if (abuf == 0) { pg_free(schema); _tx_unlock(db, fd); return 0; }    # 1.16.2
-        var ahops = 0;
-        var amaxhops = load64(hdr + HDR_PGCOUNT);
-        if (amaxhops < 1) { amaxhops = 1; }
-        while (acur != 0) {
-            # 1.14.0: bounded chain walk — see tbl_drop in table.cyr.
-            ahops = ahops + 1;
-            if (ahops > amaxhops) { acur = 0; continue; }
-            page_read(fd, acur, abuf);
-            var anr = _dp_nrows_clamped(abuf, rsz);
-            for (var ai = 0; ai < anr; ai = ai + 1) {
-                var arp = abuf + DP_DATA + ai * rsz;
-                if (where_eval(arp, schema, ncols, _spr())) {
-                    agg_count = agg_count + 1;
-                    if (agg != AGG_COUNT) {
-                        var av = row_read_int(arp, agg_off);
-                        if (agg == AGG_SUM) { agg_val = agg_val + av; }
-                        elif (agg_init == 0) { agg_val = av; agg_init = 1; }
-                        elif (agg == AGG_MIN) { if (av < agg_val) { agg_val = av; } }
-                        elif (agg == AGG_MAX) { if (av > agg_val) { agg_val = av; } }
-                    }
-                }
+# The refs an index gives the query's WHERE, in a buffer at `out` (the caller
+# frees it), and their count; -1, with 0 at `out`, when none narrows it; -2 when
+# the buffer was refused, which fails the query.
+fn _query_lookup(q, out): i64 {
+    store64(out, 0);
+    if (load64(_spr() + PR_WHERE_N) == 0) { return 0 - 1; }
+    var refs = _pt_alloc(IDX_PLAN_MAX * 8);
+    if (refs == 0) { return 0 - 2; }
+    var n = _idx_plan(load64(q + Q_FD), load64(q + Q_HDR), load64(q + Q_SCHEMA),
+      load64(q + Q_NCOLS), load64(q + Q_NROWS), refs, q + Q_PI);
+    if (n < 0) { _pt_free(refs); return 0 - 1; }
+    store64(out, refs);
+    return n;
+}
+
+# The row `ref` names, in `buf`, whose page number is kept at `lpgp`, if it meets
+# the WHERE; 0 when it does not, or `ref` is a tombstone. -1 when a page could
+# not be read, which fails the query; -2 when the ref is not one for a row of
+# this table in the plan's range: the index is out of step with its rows, and the
+# caller scans instead. Such an entry used to be skipped, and its row with it
+# (1.17.1).
+fn _query_ref_row(q, ref, buf, lpgp): i64 {
+    if (ref == (0 - 1)) { return 0; }
+    var pg = _bt_ref_pg(ref);
+    if (pg != load64(lpgp)) {
+        store64(lpgp, 0 - 1);
+        var r = page_read_checked(load64(q + Q_FD), load64(q + Q_HDR), pg, buf);
+        if (r == PATRA_ERR_IO) { return 0 - 1; }
+        if (r != PATRA_OK) { return 0 - 2; }
+        if (_dp_owned(buf, load64(q + Q_OWNER)) == 0) { return 0 - 2; }
+        store64(lpgp, pg);
+    }
+    var rp = _bt_row_ptr(buf, _bt_ref_slot(ref), load64(q + Q_RSZ));
+    if (rp == 0) { return 0 - 2; }
+    if (where_eval(rp, load64(q + Q_SCHEMA), load64(q + Q_NCOLS), _spr()) != 0) { return rp; }
+    if (_plan_stale(q + Q_PI, rp) != 0) { return 0 - 2; }
+    return 0;
+}
+
+# ── Aggregates ────────────────────
+
+# An aggregate's running state. AG_HI counts the times SUM's 64 bits wrapped, up
+# less down: the true sum fits exactly when it ends at 0 (1.17.1).
+enum AgOff { AG_KIND = 0; AG_COFF = 8; AG_N = 16; AG_VAL = 24; AG_HI = 32; AG_SZ = 40; }
+
+fn _agg_row(ag, rp): i64 {
+    var n = load64(ag + AG_N);
+    store64(ag + AG_N, n + 1);
+    var kind = load64(ag + AG_KIND);
+    if (kind == AGG_COUNT) { return 0; }
+    var v = load64(rp + load64(ag + AG_COFF));
+    var a = load64(ag + AG_VAL);
+    if (kind == AGG_SUM) {
+        var s = a + v;
+        if (v >= 0) { if (s < a) { store64(ag + AG_HI, load64(ag + AG_HI) + 1); } }
+        elif (s > a) { store64(ag + AG_HI, load64(ag + AG_HI) - 1); }
+        store64(ag + AG_VAL, s);
+        return 0;
+    }
+    if (n == 0) { store64(ag + AG_VAL, v); return 0; }
+    if (kind == AGG_MIN) { if (v < a) { store64(ag + AG_VAL, v); } }
+    elif (v > a) { store64(ag + AG_VAL, v); }
+    return 0;
+}
+
+# Run the aggregate over every row the WHERE matches: 0, or -1 when the table
+# could not be read to its end. 1.17.1: through an index where one narrows the
+# WHERE (it always scanned), and COUNT(*) without a WHERE from the pages' row
+# counts.
+fn _agg_run(q, ag): i64 {
+    var fd = load64(q + Q_FD);
+    var hdr = load64(q + Q_HDR);
+    var schema = load64(q + Q_SCHEMA);
+    var ncols = load64(q + Q_NCOLS);
+    var rsz = load64(q + Q_RSZ);
+    if (load64(ag + AG_KIND) == AGG_COUNT) {
+        if (load64(_spr() + PR_WHERE_N) == 0) {
+            var all = tbl_chain_rows(fd, hdr, load64(q + Q_IDX), rsz);
+            store64(ag + AG_N, all);
+            if (all < 0) { return 0 - 1; }
+            return 0;
+        }
+    }
+    var refs = 0;
+    var n = _query_lookup(q, &refs);
+    if (n == (0 - 2)) { return 0 - 1; }
+    var buf = pg_alloc();
+    if (buf == 0) { _pt_free(refs); return 0 - 1; }
+    if (n >= 0) {
+        var lpg = 0 - 1;
+        var bad = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            if (bad == 0) {
+                var rp = _query_ref_row(q, load64(refs + i * 8), buf, &lpg);
+                if (rp == (0 - 1) || rp == (0 - 2)) { bad = rp; }
+                elif (rp != 0) { _agg_row(ag, rp); }
             }
-            acur = load64(abuf + DP_NEXT);
         }
-        pg_free(abuf);
-        pg_free(schema);
-        _tx_unlock(db, fd);
-
-        if (agg == AGG_COUNT) { agg_val = agg_count; }
-
-        # Build 1-row, 1-column result
-        var ars = _pt_alloc(RS_HDR_SZ + 8 + 32 + 8);
-        if (ars == 0) { return 0; }                                         # 1.16.2
-        memset(ars, 0, RS_HDR_SZ + 8 + 32 + 8);
-        store64(ars + RS_NCOLS, 1);
-        store64(ars + RS_NROWS, 1);
-        store64(ars + RS_TYPES, ars + RS_HDR_SZ);
-        store64(ars + RS_NAMES, ars + RS_HDR_SZ + 8);
-        store64(ars + RS_ROWSZ, 8);
-        store64(ars + RS_DATA, ars + RS_HDR_SZ + 8 + 32);
-        store64(ars + RS_HDR_SZ, COL_INT);
-        # Column name based on aggregate type
-        var aname = ars + RS_HDR_SZ + 8;
-        if (agg == AGG_COUNT) { memcpy(aname, "count", 5); }
-        elif (agg == AGG_SUM) { memcpy(aname, "sum", 3); }
-        elif (agg == AGG_MIN) { memcpy(aname, "min", 3); }
-        elif (agg == AGG_MAX) { memcpy(aname, "max", 3); }
-        store64(ars + RS_HDR_SZ + 8 + 32, agg_val);
-        # An aggregate is one row, which a LIMIT 0 removes like any other.
-        if (_pr_limit() == 0) { store64(ars + RS_NROWS, 0); }
-        return ars;
+        _pt_free(refs);
+        if (bad == 0) { pg_free(buf); return 0; }
+        if (bad == (0 - 1)) { pg_free(buf); return 0 - 1; }
+        store64(ag + AG_N, 0);               # start over, from the table itself
+        store64(ag + AG_VAL, 0);
+        store64(ag + AG_HI, 0);
     }
+    var w[96];                               # DW_SZ
+    _dp_walk_tbl(&w, _tbl_entry(hdr, load64(q + Q_IDX)), rsz);
+    while (_dp_step(fd, hdr, &w, buf) != 0) {
+        var nr = _dp_nrows_clamped(buf, rsz);
+        var p = buf + DP_DATA;
+        for (var r = 0; r < nr; r = r + 1) {
+            if (where_eval(p, schema, ncols, _spr()) != 0) { _agg_row(ag, p); }
+            p = p + rsz;
+        }
+    }
+    pg_free(buf);
+    if (load64(&w + DW_ERR) != 0) { return 0 - 1; }
+    return 0;
+}
 
-    var plan_refs = _pt_alloc(8192);
-    if (plan_refs == 0) { pg_free(schema); _tx_unlock(db, fd); return 0; }  # 1.16.2
-    var plan_n = _idx_plan(fd, hdr, schema, ncols, nrows, plan_refs);
+# An aggregate query's result: one row, one INT column. 0 when it fails.
+fn _query_agg(q): i64 {
+    var kind = load64(_spr() + PR_AGG_TYPE);
+    var ag[40];                              # AgOff (AG_SZ)
+    _pt_zero(&ag, AG_SZ);
+    store64(&ag + AG_KIND, kind);
+    if (kind != AGG_COUNT) {
+        var schema = load64(q + Q_SCHEMA);
+        var ci = _wh_resolve_col(schema, load64(q + Q_NCOLS),
+          load64(_spr() + PR_AGG_COL_PTR), load64(_spr() + PR_AGG_COL_LEN));
+        if (ci < 0) { return 0; }
+        # 1.16.0: SUM / MIN / MAX are integer aggregates, so the column must be
+        # INT. Any other column was summed as the first 8 bytes of its field: a
+        # STR's leading characters, and for TEXT / BYTES the chain's PAGE
+        # NUMBER — internal storage handed back as a result.
+        if (load64(schema + SCH_START + ci * SCH_ENTRY_SZ + SCH_CTYPE) != COL_INT) { return 0; }
+        store64(&ag + AG_COFF, row_field_offset(schema, load64(q + Q_NCOLS), ci));
+    }
+    if (_agg_run(q, &ag) != 0) { return 0; }
+    # 1.17.1: a SUM that does not fit an i64 fails the query. It wrapped.
+    if (load64(&ag + AG_HI) != 0) { return 0; }
+    var val = load64(&ag + AG_VAL);
+    if (kind == AGG_COUNT) { val = load64(&ag + AG_N); }
+
+    var rs = _pt_alloc(RS_HDR_SZ + 8 + 32 + 8);
+    if (rs == 0) { return 0; }
+    _pt_zero(rs, RS_HDR_SZ + 8 + 32 + 8);
+    store64(rs + RS_NCOLS, 1);
+    store64(rs + RS_NROWS, 1);
+    store64(rs + RS_TYPES, rs + RS_HDR_SZ);
+    store64(rs + RS_NAMES, rs + RS_HDR_SZ + 8);
+    store64(rs + RS_ROWSZ, 8);
+    store64(rs + RS_DATA, rs + RS_HDR_SZ + 8 + 32);
+    store64(rs + RS_HDR_SZ, COL_INT);
+    var name = rs + RS_HDR_SZ + 8;
+    if (kind == AGG_COUNT) { memcpy(name, "count", 5); }
+    elif (kind == AGG_SUM) { memcpy(name, "sum", 3); }
+    elif (kind == AGG_MIN) { memcpy(name, "min", 3); }
+    elif (kind == AGG_MAX) { memcpy(name, "max", 3); }
+    store64(rs + RS_HDR_SZ + 8 + 32, val);
+    # An aggregate is one row, which a LIMIT 0 removes like any other.
+    if (_pr_limit() == 0) { store64(rs + RS_NROWS, 0); }
+    return rs;
+}
+
+# ── Rows ────────────────────
+
+# An empty result set of the columns at `types` / `names` (RS_TYPES / RS_NAMES
+# layout) with room for `rows` rows of `rsz` bytes, or 0.
+#
+# The row area is not cleared (1.17.1): a row is copied in whole before RS_NROWS
+# counts it, and nothing reads past that. Clearing it — every row of the table,
+# whatever the WHERE — was most of what a filtered query cost.
+fn _rs_new(ncols, types, names, rsz, rows): i64 {
+    var fixed = RS_HDR_SZ + ncols * 8 + ncols * SCH_CNAME_MAX;
+    # `rows` can come from TBL_NROWS, a directory field off the disk: guard the
+    # multiply before it wraps i64 negative. (audit 2026-08-18 S0-5)
+    if (rows < 0) { rows = 0; }
+    if (rsz <= 0) { return 0; }
+    if (rows > (0x7FFFFFFFFFFFFFFF - fixed) / rsz) { return 0; }
+    var rs = _pt_alloc(fixed + rows * rsz);
+    if (rs == 0) { return 0; }
+    var tp = rs + RS_HDR_SZ;
+    var np = tp + ncols * 8;
+    store64(rs + RS_NCOLS, ncols);
+    store64(rs + RS_NROWS, 0);
+    store64(rs + RS_TYPES, tp);
+    store64(rs + RS_NAMES, np);
+    store64(rs + RS_ROWSZ, rsz);
+    store64(rs + RS_DATA, np + ncols * SCH_CNAME_MAX);
+    _pt_copy(tp, types, ncols * 8);
+    _pt_copy(np, names, ncols * SCH_CNAME_MAX);
+    return rs;
+}
+
+# _rs_new for the table's own columns, as `SELECT *` returns them.
+fn _rs_new_table(q, rows): i64 {
+    var schema = load64(q + Q_SCHEMA);
+    var ncols = load64(q + Q_NCOLS);
+    var types[256];                          # MAX_COLS words
+    var names[1024];                         # MAX_COLS names
+    for (var i = 0; i < ncols; i = i + 1) {
+        var ce = schema + SCH_START + i * SCH_ENTRY_SZ;
+        store64(&types + i * 8, load64(ce + SCH_CTYPE));
+        _pt_copy(&names + i * SCH_CNAME_MAX, ce + SCH_CNAME, SCH_CNAME_MAX);
+    }
+    return _rs_new(ncols, &types, &names, load64(q + Q_RSZ), rows);
+}
+
+# The rows the `n` refs at `refs` name that meet the WHERE, as a result set; 0
+# when the query must fail; -1 when the index proved out of step and the caller
+# must scan.
+fn _query_fill_refs(q, refs, n): i64 {
+    var rs = _rs_new_table(q, n);
+    if (rs == 0) { return 0; }
+    var buf = pg_alloc();
+    if (buf == 0) { _pt_free(rs); return 0; }
+    var rsz = load64(q + Q_RSZ);
+    var out = load64(rs + RS_DATA);
+    var got = 0;
+    var bad = 0;
+    var lpg = 0 - 1;
+    for (var i = 0; i < n; i = i + 1) {
+        if (bad == 0) {
+            var rp = _query_ref_row(q, load64(refs + i * 8), buf, &lpg);
+            if (rp == (0 - 1) || rp == (0 - 2)) { bad = rp; }
+            elif (rp != 0) {
+                _pt_copy(out + got * rsz, rp, rsz);
+                got = got + 1;
+            }
+        }
+    }
+    pg_free(buf);
+    if (bad != 0) {
+        _pt_free(rs);
+        if (bad == (0 - 2)) { return 0 - 1; }
+        return 0;
+    }
+    store64(rs + RS_NROWS, got);
+    return rs;
+}
+
+# The rows of the whole table that meet the WHERE, as a result set, or 0.
+fn _query_scan(q): i64 {
+    # With no ORDER BY, LIMIT is the number of rows wanted, so the scan stops
+    # there and the buffer is sized to it (1.17.1).
+    var lim = 0 - 1;
+    if (load64(_spr() + PR_ORDERBY_N) == 0) { lim = _pr_limit(); }
+    var cap = load64(q + Q_NROWS);
+    if (cap < 0) { cap = 0; }
+    if (lim >= 0) { if (lim < cap) { cap = lim; } }
+    var tries = 0;
+    while (tries < 2) {
+        var rs = _rs_new_table(q, cap);
+        if (rs == 0) { return 0; }
+        var ovf = 0;
+        var got = tbl_scan_where(load64(q + Q_FD), load64(q + Q_HDR), load64(q + Q_IDX), load64(rs + RS_DATA),
+          load64(q + Q_RSZ), load64(q + Q_SCHEMA), load64(q + Q_NCOLS), _spr(), cap, &ovf, lim);
+        if (got >= 0 && ovf == 0) { store64(rs + RS_NROWS, got); return rs; }
+        _pt_free(rs);
+        if (got < 0) { return 0; }
+        # 1.16.2: a matching row did not fit. `cap` came from TBL_NROWS, which
+        # reads low after a power loss left a data page ahead of its header;
+        # the result ended silently short. Size from the chain and scan again.
+        cap = tbl_chain_rows(load64(q + Q_FD), load64(q + Q_HDR), load64(q + Q_IDX), load64(q + Q_RSZ));
+        if (cap < 0) { return 0; }
+        tries = tries + 1;
+    }
+    return 0;
+}
+
+# A row query: find the rows, order them, cut them to LIMIT, take the columns
+# asked for, and read their TEXT / BYTES values. The result set, or 0.
+fn _query_rows(q): i64 {
+    var refs = 0;
+    var n = _query_lookup(q, &refs);
+    if (n == (0 - 2)) { return 0; }
     # 1.17.0: where no lookup narrows the rows, an ORDER BY ... LIMIT on an
     # indexed INT column walks that index and stops at the limit (_ord_plan).
-    # Its refs replace the lookup's; the fill below is the same.
-    if (plan_n < 0) {
-        var ord_cell[8];
-        var ord_n = _ord_plan(fd, hdr, schema, ncols, nrows, rsz, &ord_cell);
-        if (ord_n >= 0) {
-            _pt_free(plan_refs);
-            plan_refs = load64(&ord_cell);
-            plan_n = ord_n;
-        }
+    if (n < 0) {
+        n = _ord_plan(load64(q + Q_FD), load64(q + Q_HDR), load64(q + Q_OWNER), load64(q + Q_SCHEMA),
+          load64(q + Q_NCOLS), load64(q + Q_NROWS), load64(q + Q_RSZ), &refs);
     }
-    var alloc_rows = nrows;
-    if (plan_n >= 0) { alloc_rows = plan_n; }
-    # alloc_rows comes from TBL_NROWS (index path aside), a table-directory
-    # field patra_hdr_verify does not validate. Guard the multiply before it
-    # wraps i64 negative — a negative `total` made _pt_alloc hand back a tiny
-    # block while memset silently no-oped. (audit 2026-08-18 S0-5)
-    if (alloc_rows < 0) { alloc_rows = 0; }
-    var fixed = RS_HDR_SZ + ncols * 8 + ncols * SCH_CNAME_MAX;
-    var maxrows = 0;
-    if (rsz > 0) { maxrows = (0x7FFFFFFFFFFFFFFF - fixed) / rsz; }
-    if (alloc_rows > maxrows) {
-        pg_free(schema);
-        _pt_free(plan_refs);
-        _tx_unlock(db, fd);
-        return 0;
+    var rs = 0 - 1;
+    if (n >= 0) {
+        rs = _query_fill_refs(q, refs, n);
+        _pt_free(refs);
     }
-    var total = fixed + alloc_rows * rsz;
-    if (total < RS_HDR_SZ + 64) { total = RS_HDR_SZ + 64; }
-    var rs = _pt_alloc(total);
-    if (rs == 0) {                                                          # 1.16.2
-        _pt_free(plan_refs);
-        pg_free(schema);
-        _tx_unlock(db, fd);
-        return 0;
-    }
-    memset(rs, 0, total);
+    if (rs == (0 - 1)) { rs = _query_scan(q); }
+    if (rs == 0) { return 0; }
 
-    var types_ptr = rs + RS_HDR_SZ;
-    var names_ptr = types_ptr + ncols * 8;
-    var data_ptr  = names_ptr + ncols * SCH_CNAME_MAX;
-
-    store64(rs + RS_NCOLS, ncols);
-    store64(rs + RS_TYPES, types_ptr);
-    store64(rs + RS_NAMES, names_ptr);
-    store64(rs + RS_ROWSZ, rsz);
-    store64(rs + RS_DATA, data_ptr);
-
-    # Copy schema info
-    for (var i = 0; i < ncols; i = i + 1) {
-        var soff = SCH_START + i * SCH_ENTRY_SZ;
-        store64(types_ptr + i * 8, load64(schema + soff + SCH_CTYPE));
-        memcpy(names_ptr + i * SCH_CNAME_MAX, schema + soff + SCH_CNAME, SCH_CNAME_MAX);
-    }
-
-    # v1.13.1: the PLANNING half of this now runs in `_idx_plan` above, before
-    # the result buffer is allocated, so the buffer can be sized to the result.
-    # What remains here is the FILL — walking the refs the planner already
-    # produced, so the B-tree is descended exactly once.
-    var actual = 0;
-    var used_index = 0;
-    if (plan_n >= 0) {
-        used_index = 1;
-        var rbuf = pg_alloc();
-        if (rbuf == 0) {                                                    # 1.16.2
-            _pt_free(plan_refs);
-            _pt_free(rs);
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return 0;
-        }
-        var lpg = 0 - 1;
-        for (var ri = 0; ri < plan_n; ri = ri + 1) {
-            var ref = load64(plan_refs + ri * 8);
-            if (ref == (0 - 1)) { continue; }
-            var rpg = _bt_ref_pg(ref);
-            var rsl = _bt_ref_slot(ref);
-            if (rpg != lpg) {
-                # Checked read: a ref off a malformed index can name any page.
-                if (page_read_checked(fd, hdr, rpg, rbuf) != PATRA_OK) {
-                    lpg = 0 - 1;
-                    continue;
-                }
-                lpg = rpg;
-            }
-            var rp = _bt_row_ptr(rbuf, rsl, rsz);
-            if (rp == 0) { continue; }
-            if (where_eval(rp, schema, ncols, _spr())) {
-                memcpy(data_ptr + actual * rsz, rp, rsz);
-                actual = actual + 1;
-            }
-        }
-        pg_free(rbuf);
-    }
-    _pt_free(plan_refs);
-
-    if (used_index == 0) {
-        var ovf = 0;
-        actual = tbl_scan_where(fd, hdr, idx, data_ptr, rsz, schema, ncols, _spr(), alloc_rows, &ovf);
-        # 1.16.2: the scan's page buffer was refused.
-        if (actual < 0) { ovf = 0; }
-        # 1.16.2: a matching row did not fit. alloc_rows came from TBL_NROWS,
-        # which reads low after a power loss left a data page ahead of its
-        # header; the result ended silently short (COUNT(*) walks the chain and
-        # disagreed). Size from the chain and scan again — only on overflow.
-        if (ovf != 0) {
-            var real = tbl_chain_rows(fd, hdr, idx, rsz);
-            var rs2 = 0;
-            if (real > alloc_rows) {
-                if (real <= maxrows) { rs2 = _pt_alloc(fixed + real * rsz); }
-            }
-            if (rs2 == 0) {
-                _pt_free(rs);
-                pg_free(schema);
-                _tx_unlock(db, fd);
-                return 0;
-            }
-            memcpy(rs2, rs, fixed);
-            types_ptr = rs2 + RS_HDR_SZ;
-            names_ptr = types_ptr + ncols * 8;
-            data_ptr = names_ptr + ncols * SCH_CNAME_MAX;
-            store64(rs2 + RS_TYPES, types_ptr);
-            store64(rs2 + RS_NAMES, names_ptr);
-            store64(rs2 + RS_DATA, data_ptr);
-            _pt_free(rs);
-            rs = rs2;
-            actual = tbl_scan_where(fd, hdr, idx, data_ptr, rsz, schema, ncols, _spr(), real, 0);
-        }
-        if (actual < 0) {
-            _pt_free(rs);
-            pg_free(schema);
-            _tx_unlock(db, fd);
-            return 0;
-        }
-    }
-    store64(rs + RS_NROWS, actual);
-
-    pg_free(schema);
-    # NB: the shared flock (patra_lock_sh above) is intentionally held PAST here —
-    # through ORDER BY / LIMIT / projection and the _rs_materialize snapshot — and
-    # released at each return below. TEXT/BYTES payloads must be read under this
-    # lock (see _rs_materialize); the transforms are all in-memory so the extra
-    # hold is bounded and cheap, and the lock is fully released before returning.
-
-    # ORDER BY (multi-column)
-    var obn = load64(_spr() + PR_ORDERBY_N);
-    if (obn > 0) {
-        var ob_idxs = _pt_alloc(obn * 8);
-        var ob_types = _pt_alloc(obn * 8);
-        var ob_dirs = _pt_alloc(obn * 8);
-        var np = load64(rs + RS_NAMES);
-        var ob_valid = 1;
-        # 1.16.2: checked; a refusal (here or in the sort) fails the query.
-        var ob_ok = 1;
-        if (ob_idxs == 0) { ob_ok = 0; }
-        if (ob_types == 0) { ob_ok = 0; }
-        if (ob_dirs == 0) { ob_ok = 0; }
-        if (ob_ok == 0) { obn = 0; ob_valid = 0; }
-        for (var oi = 0; oi < obn; oi = oi + 1) {
-            var ob = _spr() + PR_ORDERBY_COLS + oi * OB_SZ;
-            var ob_p = load64(ob + OB_PTR);
-            var ob_l = load64(ob + OB_LEN);
-            var ob_d = load64(ob + OB_DIR);
-            var ci = 0 - 1;
-            for (var c = 0; c < ncols; c = c + 1) {
-                var cn = np + c * SCH_CNAME_MAX;
-                if (strlen(cn) == ob_l) {
-                    if (memeq(cn, ob_p, ob_l)) { ci = c; }
-                }
-            }
-            # 1.14.0: an unresolved ORDER BY column left ci at -1 and then
-            # indexed the type array with it — `types_ptr + (-1) * 8` reads the
-            # 8 bytes BEFORE the allocation, on a plain
-            # `ORDER BY typo_column`. 1.16.0: _ob_validate refuses that query
-            # before the scan, so ci is always resolved here; ob_valid stays
-            # as the guard against the read.
-            if (ci < 0) { ob_valid = 0; }
-            store64(ob_idxs + oi * 8, ci);
-            if (ci >= 0) {
-                store64(ob_types + oi * 8, load64(types_ptr + ci * 8));
-            } else {
-                store64(ob_types + oi * 8, 0);
-            }
-            store64(ob_dirs + oi * 8, ob_d);
-        }
-        if (ob_valid != 0) {
-            if (_sort_result_multi(rs, ob_idxs, ob_types, ob_dirs, obn) != PATRA_OK) { ob_ok = 0; }
-        }
-        _pt_free(ob_idxs);
-        _pt_free(ob_types);
-        _pt_free(ob_dirs);
-        if (ob_ok == 0) {
-            _pt_free(rs);
-            _tx_unlock(db, fd);
-            return 0;
-        }
-    }
-
-    # LIMIT
+    if (_rs_order(rs) != PATRA_OK) { _pt_free(rs); return 0; }
     var lim = _pr_limit();
-    if (lim >= 0) {
-        if (actual > lim) {
-            store64(rs + RS_NROWS, lim);
-        }
+    if (lim >= 0) { if (load64(rs + RS_NROWS) > lim) { store64(rs + RS_NROWS, lim); } }
+    rs = _rs_project(rs);
+    if (rs == 0) { return 0; }
+    if (_rs_materialize(load64(q + Q_FD), load64(q + Q_HDR), rs) != PATRA_OK) {
+        patra_result_free(rs);
+        return 0;
     }
-
-    # Projection (SELECT col1, col2, ...). PR_PROJ_N = 0 is SELECT *, returned as-is.
-    # Runs after ORDER BY / LIMIT so sort can reference columns not in the projection.
-    var pjn = load64(_spr() + PR_PROJ_N);
-    if (pjn > 0) {
-        var pj_idxs = _pt_alloc(pjn * 8);
-        var pj_types = _pt_alloc(pjn * 8);
-        var pj_offs = _pt_alloc(pjn * 8);
-        var pj_names_src = load64(rs + RS_NAMES);
-        var pj_types_src = load64(rs + RS_TYPES);
-        var pj_valid = 1;
-        # 1.16.2: checked; a refusal fails the query below, as a bad column does.
-        if (pj_idxs == 0) { pj_valid = 0; }
-        if (pj_types == 0) { pj_valid = 0; }
-        if (pj_offs == 0) { pj_valid = 0; }
-        if (pj_valid == 0) { pjn = 0; }
-        for (var pji = 0; pji < pjn; pji = pji + 1) {
-            var pj_item = _spr() + PR_ITEMS + pji * SEL_SZ;
-            var pj_p = load64(pj_item + SEL_PTR);
-            var pj_l = load64(pj_item + SEL_LEN);
-            var pj_ci = 0 - 1;
-            for (var pj_c = 0; pj_c < ncols; pj_c = pj_c + 1) {
-                var pj_cn = pj_names_src + pj_c * SCH_CNAME_MAX;
-                if (strlen(pj_cn) == pj_l) {
-                    if (memeq(pj_cn, pj_p, pj_l)) { pj_ci = pj_c; }
-                }
-            }
-            if (pj_ci < 0) { pj_valid = 0; }
-            store64(pj_idxs + pji * 8, pj_ci);
-            if (pj_ci >= 0) {
-                store64(pj_types + pji * 8, load64(pj_types_src + pj_ci * 8));
-                store64(pj_offs + pji * 8, _rs_field_off(rs, pj_ci));
-            }
-        }
-        if (pj_valid == 0) {
-            _pt_free(pj_idxs);
-            _pt_free(pj_types);
-            _pt_free(pj_offs);
-            _pt_free(rs);
-            _tx_unlock(db, fd);
-            return 0;
-        }
-
-        var pj_new_rsz = 0;
-        for (var pji2 = 0; pji2 < pjn; pji2 = pji2 + 1) {
-            pj_new_rsz = pj_new_rsz + row_col_size(load64(pj_types + pji2 * 8));
-        }
-
-        var pj_out_n = load64(rs + RS_NROWS);
-        var pj_total = RS_HDR_SZ + pjn * 8 + pjn * SCH_CNAME_MAX + pj_out_n * pj_new_rsz;
-        if (pj_total < RS_HDR_SZ + 64) { pj_total = RS_HDR_SZ + 64; }
-        var rs2 = _pt_alloc(pj_total);
-        if (rs2 == 0) {                                                     # 1.16.2
-            _pt_free(pj_idxs);
-            _pt_free(pj_types);
-            _pt_free(pj_offs);
-            _pt_free(rs);
-            _tx_unlock(db, fd);
-            return 0;
-        }
-        memset(rs2, 0, pj_total);
-        var pj_t = rs2 + RS_HDR_SZ;
-        var pj_nm = pj_t + pjn * 8;
-        var pj_d = pj_nm + pjn * SCH_CNAME_MAX;
-        store64(rs2 + RS_NCOLS, pjn);
-        store64(rs2 + RS_NROWS, pj_out_n);
-        store64(rs2 + RS_TYPES, pj_t);
-        store64(rs2 + RS_NAMES, pj_nm);
-        store64(rs2 + RS_ROWSZ, pj_new_rsz);
-        store64(rs2 + RS_DATA, pj_d);
-
-        for (var pji3 = 0; pji3 < pjn; pji3 = pji3 + 1) {
-            var pj_ci3 = load64(pj_idxs + pji3 * 8);
-            store64(pj_t + pji3 * 8, load64(pj_types + pji3 * 8));
-            memcpy(pj_nm + pji3 * SCH_CNAME_MAX,
-              pj_names_src + pj_ci3 * SCH_CNAME_MAX, SCH_CNAME_MAX);
-        }
-
-        var pj_old_data = load64(rs + RS_DATA);
-        var pj_old_rsz = load64(rs + RS_ROWSZ);
-        for (var pj_ri = 0; pj_ri < pj_out_n; pj_ri = pj_ri + 1) {
-            var pj_src = pj_old_data + pj_ri * pj_old_rsz;
-            var pj_dst = pj_d + pj_ri * pj_new_rsz;
-            var pj_dst_off = 0;
-            for (var pji4 = 0; pji4 < pjn; pji4 = pji4 + 1) {
-                var pj_so = load64(pj_offs + pji4 * 8);
-                var pj_fsz = row_col_size(load64(pj_types + pji4 * 8));
-                memcpy(pj_dst + pj_dst_off, pj_src + pj_so, pj_fsz);
-                pj_dst_off = pj_dst_off + pj_fsz;
-            }
-        }
-
-        _pt_free(pj_idxs);
-        _pt_free(pj_types);
-        _pt_free(pj_offs);
-        _pt_free(rs);
-        # Snapshot TEXT/BYTES payloads of the projected result, then drop the lock.
-        var pmr = _rs_materialize(fd, hdr, rs2);
-        _tx_unlock(db, fd);
-        if (pmr != PATRA_OK) { patra_result_free(rs2); return 0; }
-        return rs2;
-    }
-
-    # Snapshot TEXT/BYTES payloads of the (unprojected) result, then drop the lock.
-    var mr = _rs_materialize(fd, hdr, rs);
-    _tx_unlock(db, fd);
-    if (mr != PATRA_OK) { patra_result_free(rs); return 0; }
     return rs;
+}
+
+# Column `name` of a result set, or -1.
+fn _rs_col(rs, name, nlen): i64 {
+    var ncols = load64(rs + RS_NCOLS);
+    for (var c = 0; c < ncols; c = c + 1) {
+        var cn = load64(rs + RS_NAMES) + c * SCH_CNAME_MAX;
+        if (strlen(cn) == nlen) { if (memeq(cn, name, nlen)) { return c; } }
+    }
+    return 0 - 1;
+}
+
+# Sort `rs` by the query's ORDER BY, if it has one. An error fails the query.
+fn _rs_order(rs): i64 {
+    var obn = load64(_spr() + PR_ORDERBY_N);
+    if (obn == 0) { return PATRA_OK; }
+    var offs[64];                            # OB_MAX words each
+    var types[64];
+    var dirs[64];
+    for (var i = 0; i < obn; i = i + 1) {
+        var ob = _spr() + PR_ORDERBY_COLS + i * OB_SZ;
+        # _ob_validate has refused a name the table does not have; a -1 here
+        # would read before the type array (1.14.0).
+        var c = _rs_col(rs, load64(ob + OB_PTR), load64(ob + OB_LEN));
+        if (c < 0) { return PATRA_ERR_NOTFOUND; }
+        store64(&offs + i * 8, _rs_field_off(rs, c));
+        store64(&types + i * 8, load64(load64(rs + RS_TYPES) + c * 8));
+        store64(&dirs + i * 8, load64(ob + OB_DIR));
+    }
+    return _sort_result_multi(rs, &offs, &types, &dirs, obn);
+}
+
+# The columns the SELECT names, as a new result set; `rs` is freed. `SELECT *`
+# returns `rs` itself. 0 for a name the table does not have, or no memory.
+# Runs after ORDER BY / LIMIT so the sort can use columns not asked for.
+fn _rs_project(rs): i64 {
+    var pn = load64(_spr() + PR_PROJ_N);
+    if (pn == 0) { return rs; }
+    var types[256];                          # MAX_COLS words each, and names
+    var offs[256];
+    var names[1024];
+    var rsz = 0;
+    for (var i = 0; i < pn; i = i + 1) {
+        var item = _spr() + PR_ITEMS + i * SEL_SZ;
+        var c = _rs_col(rs, load64(item + SEL_PTR), load64(item + SEL_LEN));
+        if (c < 0) { _pt_free(rs); return 0; }
+        var ct = load64(load64(rs + RS_TYPES) + c * 8);
+        store64(&types + i * 8, ct);
+        store64(&offs + i * 8, _rs_field_off(rs, c));
+        _pt_copy(&names + i * SCH_CNAME_MAX, load64(rs + RS_NAMES) + c * SCH_CNAME_MAX, SCH_CNAME_MAX);
+        rsz = rsz + row_col_size(ct);
+    }
+    var nrows = load64(rs + RS_NROWS);
+    var out = _rs_new(pn, &types, &names, rsz, nrows);
+    if (out != 0) {
+        var src = load64(rs + RS_DATA);
+        var dst = load64(out + RS_DATA);
+        var srsz = load64(rs + RS_ROWSZ);
+        for (var r = 0; r < nrows; r = r + 1) {
+            for (var k = 0; k < pn; k = k + 1) {
+                var sz = row_col_size(load64(&types + k * 8));
+                _pt_copy(dst, src + load64(&offs + k * 8), sz);
+                dst = dst + sz;
+            }
+            src = src + srsz;
+        }
+        store64(out + RS_NROWS, nrows);
+    }
+    _pt_free(rs);
+    return out;
 }
 
 # ── Prepared statements (1.8.2) ────────────
@@ -3771,7 +3566,7 @@ fn _patra_prepare_impl(db, sql): i64 {
     # 1.16.2: checked (a refusal was a copy through 0).
     if (stmt == 0) { _pt_free(sbuf); return 0; }
     if (sbuf == 0) { _pt_free(stmt); return 0; }
-    memcpy(sbuf, sql, slen);
+    _pt_copy(sbuf, sql, slen);
     store8(sbuf + slen, 0);
     store64(stmt + STMT_SQL, sbuf);
     store64(stmt + STMT_SQL_LEN, slen);
@@ -3782,16 +3577,21 @@ fn _patra_prepare_impl(db, sql): i64 {
         return 0;
     }
     sql_tokenize(sbuf);
-    if (sql_parse() != PATRA_OK) {
+    var pr = sql_parse();
+    # 1.17.1: and no more placeholders than the handle has room to bind. An
+    # UPDATE can name 34 (its SET list needs no commas), and binding the last
+    # two wrote past the end of the handle.
+    if (pr == PATRA_OK) { if (load64(_spr() + PR_NPARAMS) > BIND_MAX) { pr = PATRA_ERR_PARAM; } }
+    if (pr != PATRA_OK) {
         _pt_free(sbuf);
         _pt_free(stmt);
         return 0;
     }
-    memcpy(stmt + STMT_PR_BUF, _spr(), 4096);
+    _pt_copy(stmt + STMT_PR_BUF, _spr(), PR_SZ);
     # Record the `?` count and zero the bind area. Unbound slots default to
     # INT 0; patra_bind_* fill the rest before exec.
     store64(stmt + STMT_NPARAMS, load64(_spr() + PR_NPARAMS));
-    memset(stmt + STMT_BINDS, 0, BIND_MAX * BIND_SZ);
+    _pt_zero(stmt + STMT_BINDS, BIND_MAX * BIND_SZ);
     return stmt;
 }
 
@@ -3806,18 +3606,8 @@ fn patra_finalize(stmt): i64 {
 
 # Internal: copy the cached parse result into _spr() so the existing
 # _exec_* / _patra_query_exec dispatch sees the prepared statement's
-# tables/values. Single-threaded; the global is overwritten per call.
-# Word-at-a-time copy because stdlib memcpy is byte-by-byte and 4KB
-# per call would eat most of the prepare win.
-fn _stmt_restore(stmt): i64 {
-    var src = stmt + STMT_PR_BUF;
-    var i = 0;
-    while (i < 4096) {
-        store64(_spr() + i, load64(src + i));
-        i = i + 8;
-    }
-    return 0;
-}
+# tables/values. The buffer is this thread's, overwritten per call.
+fn _stmt_restore(stmt): i64 { return _pt_copy(_spr(), stmt + STMT_PR_BUF, PR_SZ); }
 
 # Patch `?` placeholders in the WHERE conditions of the restored parse result
 # with the stmt's bound values. INT binds rewrite WH_INT_VAL; text binds rewrite
@@ -3960,19 +3750,7 @@ fn _patra_exec_prepared_impl(db, stmt): i64 {
     if (_sql_ensure() != PATRA_OK) { return PATRA_ERR_IO; }      # 1.16.2
     _stmt_restore(stmt);
     _apply_binds(stmt);
-    var st = load64(_spr() + PR_STMT);
-    if (st == STMT_CREATE) { return _exec_create(db); }
-    if (st == STMT_INSERT) { return _exec_insert(db); }
-    if (st == STMT_UPDATE) { return _exec_update(db); }
-    if (st == STMT_DELETE) { return _exec_delete(db); }
-    if (st == STMT_CREATE_INDEX) { return _exec_create_index(db); }
-    if (st == STMT_DROP) { return _exec_drop(db); }
-    if (st == STMT_VACUUM) { return _exec_vacuum(db); }
-    if (st == STMT_ALTER_ADD) { return _exec_alter_add(db); }
-    if (st == STMT_ALTER_RENAME_TBL) { return _exec_alter_rename_tbl(db); }
-    if (st == STMT_ALTER_RENAME_COL) { return _exec_alter_rename_col(db); }
-    if (st == STMT_ALTER_DROP_COL) { return _exec_alter_drop_col(db); }
-    return PATRA_ERR_SYNTAX;
+    return _exec_stmt(db);
 }
 
 # Execute a prepared SELECT, returning a result set or 0.
@@ -4012,8 +3790,8 @@ fn patra_bind_int(stmt, idx, val): i64 {
 # to the row / compared as-is — never reparsed as SQL — so embedded quotes and
 # other metacharacters cannot escape the value (this is the safe path for free
 # text that `patra_exec` string literals can't carry). `len` 0 is an empty value.
-# Returns PATRA_ERR_PARAM if the stmt is null, idx is out of range or len is
-# negative; a refused bind stores nothing, so the slot keeps what it held. A
+# Returns PATRA_ERR_PARAM if the stmt is null, idx is out of range, len is
+# negative or ptr is 0 with a length; a refused bind stores nothing, so the slot keeps what it held. A
 # negative len was stored and copied into the row by the exec: a TEXT cell kept
 # it, a STR cell was emptied, a WHERE value matched nothing (CHANGELOG [1.16.6]).
 fn patra_bind_text(stmt, idx, ptr, len): i64 {
@@ -4021,6 +3799,7 @@ fn patra_bind_text(stmt, idx, ptr, len): i64 {
     if (idx < 0) { return PATRA_ERR_PARAM; }
     if (idx >= load64(stmt + STMT_NPARAMS)) { return PATRA_ERR_PARAM; }
     if (len < 0) { return PATRA_ERR_PARAM; }
+    if (ptr == 0 && len > 0) { return PATRA_ERR_PARAM; }     # 1.17.1
     var slot = stmt + STMT_BINDS + idx * BIND_SZ;
     store64(slot + BIND_TYPE, COL_STR);
     store64(slot + BIND_PTR, ptr);
@@ -4153,7 +3932,7 @@ fn patra_result_read_bytes(db, rs, row, col, out): i64 {
     # 1.16.5: no snapshot for a cell that is not empty — a malformed chain (the
     # row's length) or a ref with no valid length (-1) — is one answer.
     if (payload == 0 || blen < 0) { return PATRA_ERR_PAGE; }
-    memcpy(out, payload, blen);
+    _pt_copy(out, payload, blen);
     return PATRA_OK;
 }
 
@@ -4195,7 +3974,7 @@ fn patra_result_read_text(db, rs, row, col, out): i64 {
     # 1.16.5: as patra_result_read_bytes — a malformed chain or a ref with no
     # valid length, no snapshot either way, is one answer.
     if (payload == 0 || tlen < 0) { return PATRA_ERR_PAGE; }
-    memcpy(out, payload, tlen);
+    _pt_copy(out, payload, tlen);
     return PATRA_OK;
 }
 
@@ -4237,8 +4016,9 @@ fn patra_result_free(rs): i64 {
 #   COL_BYTES → bptrs[i] + blens[i] (binary buffer + length; empty if 0)
 #   COL_TEXT  → bptrs[i] + blens[i] (as COL_BYTES)
 # Arrays whose slots aren't consulted can be 0 (null). Returns PATRA_OK,
-# PATRA_ERR_NOTFOUND, PATRA_ERR_COLCOUNT, PATRA_ERR_TYPE, or PATRA_ERR_PARAM
-# for a negative BYTES / TEXT length (1.16.6; nothing is written).
+# PATRA_ERR_NOTFOUND, PATRA_ERR_COLCOUNT, PATRA_ERR_TYPE, PATRA_ERR_ROWSZ for a
+# STR over 255 bytes, or PATRA_ERR_PARAM for a negative length, a length with a
+# 0 address, or a STR holding a NUL; nothing is written for any of them.
 # Programmatic row insert; the only path that can write BYTES columns.
 fn patra_insert_row(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens): i64 {
     var _tx = 0;
@@ -4259,8 +4039,7 @@ fn patra_insert_row(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, 
 # is probed BEFORE the BYTES/TEXT content chain is allocated, so a duplicate
 # costs only the indexed-key probe — no chain write or cleanup. Requires an
 # index on the conflict column (no index => nothing to dedup => always inserts).
-# A negative BYTES / TEXT length is PATRA_ERR_PARAM before the probe, as in
-# patra_insert_row (1.16.6).
+# A value patra_insert_row refuses is refused before the probe.
 # [consumer: sit — collapses the pre-flight SELECT on its object-ingest path.]
 fn patra_insert_row_or_ignore(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens): i64 {
     var _tx = 0;
@@ -4282,298 +4061,37 @@ fn _patra_insert_row_impl(db, tname, tnlen, ncols, types, ivals, sptrs, slens, b
     if (lk != PATRA_OK) { return lk; }
 
     var idx = 0;
-    var spg = 0;
+    var spg = 0;             # out-param only; an INSERT never rewrites the schema
     var schema = 0;
     var tor = _tbl_open(fd, hdr, tname, tnlen, &idx, &spg, &schema);
     if (tor != PATRA_OK) { _tx_unlock(db, fd); return tor; }
-    var entry = _tbl_entry(hdr, idx);
+    if (ncols != _sch_ncols_clamped(schema)) { return _ins_refuse(db, fd, schema, 0, PATRA_ERR_COLCOUNT); }
+    var rsz = row_compute_size(schema, ncols);
+    var row = _pt_alloc(rsz);
+    if (row == 0) { return _ins_refuse(db, fd, schema, 0, PATRA_ERR_IO); }
+    _pt_zero(row, rsz);
 
-    # 1.17.0: the free list and page count as the statement found them. A
-    # failure past this point commits the header when either moved
-    # (_db_hdr_commit_moved): the chains a failed INSERT gives back restore
-    # the list exactly while their writes succeed, but a write failing as they
-    # are given back leaves written pages the on-disk list still names.
-    var pc0 = load64(hdr + HDR_PGCOUNT);
-    var fh0 = load64(hdr + HDR_FREEHEAD);
-    var scols = _sch_ncols_clamped(schema);
-    if (ncols != scols) {
-        pg_free(schema); _tx_unlock(db, fd); return PATRA_ERR_COLCOUNT;
-    }
-
-    # Type-match every column before we write anything on disk
+    # Every column is checked as it is laid into the row, before anything is
+    # written or probed: its type, and for a value with a length, that the
+    # length is one a cell can have — 1.16.6 for BYTES / TEXT, 1.17.0 for a STR
+    # longer than its slot, 1.17.1 for a negative STR length, which emptied the
+    # cell, and a length with no address.
     for (var i = 0; i < ncols; i = i + 1) {
         var ctype = load64(schema + SCH_START + i * SCH_ENTRY_SZ + SCH_CTYPE);
-        var vtype = load64(types + i * 8);
-        if (vtype != ctype) {
-            pg_free(schema); _tx_unlock(db, fd); return PATRA_ERR_TYPE;
-        }
-        # 1.16.6: a negative BYTES / TEXT length is refused before anything is
-        # written or probed. It was stored as the cell's length, a value with
-        # no valid meaning, and the insert answered PATRA_OK.
-        if (_col_is_chain(ctype)) {
-            if (load64(blens + i * 8) < 0) {
-                pg_free(schema); _tx_unlock(db, fd); return PATRA_ERR_PARAM;
-            }
-        }
-        # 1.17.0: so is a STR value longer than its slot — before the OR IGNORE
-        # probe, as SQL INSERT refuses it before its probe. It was refused only
-        # by the write loop below, after the probe had laid it into the key cut
-        # to 255 bytes (row_write_str), so a row whose value was that prefix
-        # matched, and the insert answered PATRA_OK as a duplicate where the
-        # same call on a table without that row answered PATRA_ERR_ROWSZ.
-        # (issue 2026-11-05, from agnostic)
+        var off = row_field_offset(schema, ncols, i);
+        var p = 0;
+        var n = 0;
+        if (load64(types + i * 8) != ctype) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_TYPE); }
+        if (ctype == COL_INT) { row_write_int(row, off, load64(ivals + i * 8)); }
+        elif (ctype == COL_STR) { p = load64(sptrs + i * 8); n = load64(slens + i * 8); }
+        else { p = load64(bptrs + i * 8); n = load64(blens + i * 8); }
+        if (n < 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_PARAM); }
+        if (p == 0 && n > 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_PARAM); }
         if (ctype == COL_STR) {
-            if (load64(slens + i * 8) > COL_STR_SZ - 1) {
-                pg_free(schema); _tx_unlock(db, fd); return PATRA_ERR_ROWSZ;
-            }
-        }
+            if (n > COL_STR_SZ - 1) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_ROWSZ); }
+            if (_str_has_nul(p, n) != 0) { return _ins_refuse(db, fd, schema, row, PATRA_ERR_PARAM); }
+            row_write_str(row, off, p, n);
+        } elif (ctype != COL_INT) { row_write_bytes_ref(row, off, p, n); }
     }
-
-    var rsz = row_compute_size(schema, scols);
-    var row = _pt_alloc(rsz);
-    if (row == 0) { pg_free(schema); _tx_unlock(db, fd); return PATRA_ERR_IO; }
-    memset(row, 0, rsz);
-
-    # 1.14.0: AUTOINCREMENT. This path is a clone of _exec_insert that was
-    # written without the autoinc block, so a table declared
-    # `id INT AUTOINCREMENT` got id = 0 for EVERY row inserted through
-    # patra_insert_row / patra_insert_row_or_ignore. On an indexed autoinc
-    # column that means every row shares key 0 — and under OR IGNORE the
-    # second and subsequent rows are then "duplicates" and silently dropped.
-    # The id is resolved here, before the OR IGNORE probe, so the probe sees
-    # the final key exactly as _exec_insert's does; an auto id is max+1 and so
-    # never collides, which is why OR IGNORE only ever dedups on an explicitly
-    # supplied id.
-    var auto_col = 0 - 1;
-    var auto_val = 0;
-    var aicr = load64(schema + SCH_AUTOINC_COL);
-    if (aicr != 0) {
-        var acolr = aicr - 1;
-        if (acolr < scols) {
-            if (load64(schema + SCH_START + acolr * SCH_ENTRY_SZ + SCH_CTYPE) == COL_INT) {
-                if (load64(ivals + acolr * 8) == 0) {
-                    auto_col = acolr;
-                    var aokr = 1;
-                    auto_val = _max_int_col(fd, entry, schema, scols, acolr, &aokr) + 1;
-                    if (aokr == 0) {
-                        _pt_free(row); pg_free(schema); _tx_unlock(db, fd);
-                        return PATRA_ERR_IO;
-                    }
-                }
-            }
-        }
-    }
-
-    # OR IGNORE: probe the indexed key BEFORE writing the BYTES/TEXT chain, so a
-    # duplicate costs only the key probe — no content chain alloc/free. Index
-    # columns are always INT or STR, so writing just the key here never spills.
-    # On a miss (or no index) we fall through to the full row write below; the
-    # key column is harmlessly re-written there. STR keys are hash-indexed, so
-    # btree_search yields candidates that we byte-compare to reject collisions.
-    if (or_ignore != 0) {
-        var iic = load64(schema + SCH_IDX_COL);
-        if (iic >= 0) {
-            if (iic < scols) {
-                var iir = load64(schema + SCH_IDX_ROOT);
-                if (iir != 0) {
-                    var ictype = load64(schema + SCH_START + iic * SCH_ENTRY_SZ + SCH_CTYPE);
-                    var ikoff = row_field_offset(schema, scols, iic);
-                    if (ictype == COL_INT) {
-                        row_write_int(row, ikoff, load64(ivals + iic * 8));
-                        # The probe must see the assigned id, not the caller's 0.
-                        if (auto_col == iic) { row_write_int(row, ikoff, auto_val); }
-                    } else {
-                        row_write_str(row, ikoff, load64(sptrs + iic * 8), load64(slens + iic * 8));
-                    }
-                    var pkey = _idx_key_from_row(schema, scols, iic, row);
-                    var ihit = 0;
-                    if (ictype == COL_INT) {
-                        # Filter tombstones: a lazy-deleted INT key keeps its
-                        # btree slot with value -1, so a plain count would false-
-                        # hit a deleted-then-reinserted key. Require a live ref.
-                        # 1.14.0: collect ALL refs — see _idx_probe_refs.
-                        var incell = _pt_alloc(8);
-                        var iprobe = 0;
-                        if (incell != 0) {
-                            iprobe = _idx_probe_refs(fd, hdr, iir, pkey, incell);
-                        }
-                        if (iprobe == 0) {
-                            if (incell != 0) { _pt_free(incell); }
-                            _pt_free(row);
-                            pg_free(schema);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var inr = load64(incell);
-                        for (var ipri = 0; ipri < inr; ipri = ipri + 1) {
-                            if (ihit == 0) {
-                                if (load64(iprobe + ipri * 8) != (0 - 1)) { ihit = 1; }
-                            }
-                        }
-                        _pt_free(incell);
-                        _pt_free(iprobe);
-                    } else {
-                        # 1.14.0: collect ALL refs — see _idx_probe_refs.
-                        var rncell = _pt_alloc(8);
-                        var refs = 0;
-                        if (rncell != 0) {
-                            refs = _idx_probe_refs(fd, hdr, iir, pkey, rncell);
-                        }
-                        if (refs == 0) {
-                            if (rncell != 0) { _pt_free(rncell); }
-                            _pt_free(row);
-                            pg_free(schema);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var nrefs = load64(rncell);
-                        _pt_free(rncell);
-                        var pbuf = pg_alloc();
-                        # 1.16.2: checked; undecidable, so refused (as above).
-                        if (pbuf == 0) {
-                            _pt_free(refs);
-                            _pt_free(row);
-                            pg_free(schema);
-                            _tx_unlock(db, fd);
-                            return PATRA_ERR_FULL;
-                        }
-                        var lpg = 0 - 1;
-                        for (var ri = 0; ri < nrefs; ri = ri + 1) {
-                            if (ihit == 0) {
-                                var iref = load64(refs + ri * 8);
-                                if (iref != (0 - 1)) {
-                                    var rpg = _bt_ref_pg(iref);
-                                    var rsl = _bt_ref_slot(iref);
-                                    var pok = 1;
-                                    if (rpg != lpg) {
-                                        if (page_read_checked(fd, hdr, rpg, pbuf) != PATRA_OK) {
-                                            lpg = 0 - 1;
-                                            pok = 0;
-                                        } else { lpg = rpg; }
-                                    }
-                                    var prp = 0;
-                                    if (pok == 1) { prp = _bt_row_ptr(pbuf, rsl, rsz); }
-                                    if (prp != 0) {
-                                        if (_memeq256(prp + ikoff, row + ikoff)) {
-                                            ihit = 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        pg_free(pbuf);
-                        _pt_free(refs);
-                    }
-                    if (ihit != 0) {
-                        _pt_free(row);
-                        pg_free(schema);
-                        store64(db + DB_ROWS_AFFECTED, 0);
-                        _tx_unlock(db, fd);
-                        return PATRA_OK;
-                    }
-                }
-            }
-        }
-    }
-
-    # Write the row. BLOB payloads write their chains here. 1.16.2: every
-    # failure after the first chain gives the row's chains back
-    # (_tbl_free_row_bytes) — they used to be left written, and in autocommit
-    # the on-disk free list still named their pages.
-    for (var j = 0; j < ncols; j = j + 1) {
-        var ctj = load64(schema + SCH_START + j * SCH_ENTRY_SZ + SCH_CTYPE);
-        var off = row_field_offset(schema, scols, j);
-        if (ctj == COL_INT) {
-            row_write_int(row, off, load64(ivals + j * 8));
-        } elif (ctj == COL_STR) {
-            if (load64(slens + j * 8) > COL_STR_SZ - 1) {
-                _tbl_free_row_bytes(fd, hdr, row, schema, scols);
-                _pt_free(row);
-                pg_free(schema);
-                _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                _tx_unlock(db, fd);
-                return PATRA_ERR_ROWSZ;
-            }
-            row_write_str(row, off, load64(sptrs + j * 8), load64(slens + j * 8));
-        } else {
-            var bp = load64(bptrs + j * 8);
-            var bl = load64(blens + j * 8);
-            var head = _bytes_write_chain(fd, hdr, bp, bl);
-            # 1.16.2: checked (a refused chain stored a reference to page 0).
-            if (bl > 0) {
-                if (head == 0) {
-                    _tbl_free_row_bytes(fd, hdr, row, schema, scols);
-                    _pt_free(row);
-                    pg_free(schema);
-                    _db_hdr_commit_moved(db, fd, hdr, pc0, fh0);
-                    _tx_unlock(db, fd);
-                    return PATRA_ERR_IO;
-                }
-            }
-            row_write_bytes_ref(row, off, head, bl);
-        }
-    }
-
-    # Apply the assigned id after the column loop, which would otherwise have
-    # written the caller's 0 back over it.
-    if (auto_col >= 0) {
-        row_write_int(row, row_field_offset(schema, scols, auto_col), auto_val);
-    }
-
-    var r = tbl_insert(fd, hdr, idx, row, rsz, db + DB_LP_IDX);
-    if (r != PATRA_OK) { _tbl_free_row_bytes(fd, hdr, row, schema, scols); }
-
-    if (r == PATRA_OK) { _db_record_insert(db, schema, scols, row); }
-
-    var ierr = 0;
-    var sdirty = 0;
-    if (r == PATRA_OK) {
-        var ic = load64(schema + SCH_IDX_COL);
-        var pins = 0;
-        var ikey = 0;
-        if (ic >= 0) {
-            if (ic < scols) {
-                var ir = load64(schema + SCH_IDX_ROOT);
-                if (ir != 0) {
-                    ikey = _idx_key_from_row(schema, scols, ic, row);
-                    var nr = btree_insert(fd, hdr, ir, ikey, _tbl_last_ref_get());
-                    ierr = _bt_err_get();
-                    pins = 1;
-                    if (nr != ir) {
-                        store64(schema + SCH_IDX_ROOT, nr);
-                        sdirty = 1;
-                    }
-                }
-            }
-        }
-        # 1.17.0: the named indexes. One that refuses the row takes back the
-        # entries the others made (_ix_named_insert) and the primary's, and the
-        # row goes as for a primary refusal below.
-        if (ierr == 0) {
-            if (_ix_named_insert(fd, hdr, schema, scols, row, _tbl_last_ref_get(), &sdirty) != PATRA_OK) {
-                ierr = 1;
-                if (pins != 0) {
-                    btree_remove_ref(fd, hdr, load64(schema + SCH_IDX_ROOT), ikey, _tbl_last_ref_get());
-                }
-            }
-        }
-        # A root that moved is written once, after every index has the row.
-        if (sdirty != 0) { page_write(fd, spg, schema); }
-    }
-    # 1.16.2: as in _exec_insert — a row the index could not take is taken back.
-    if (ierr != 0) {
-        if (tbl_unappend(fd, hdr, idx, _tbl_last_ref_get(), rsz) == PATRA_OK) {
-            _tbl_free_row_bytes(fd, hdr, row, schema, scols);
-            store64(db + DB_ROWS_AFFECTED, 0);
-        }
-    }
-
-    _pt_free(row);
-    pg_free(schema);
-
-    if (r == PATRA_OK) { r = _db_hdr_commit(db, fd, hdr); }
-    else { _db_hdr_commit_moved(db, fd, hdr, pc0, fh0); }
-    if (r == PATRA_OK) { if (ierr != 0) { r = PATRA_ERR_IO; } }
-    _tx_unlock(db, fd);
-    return r;
+    return _row_insert(db, fd, hdr, idx, schema, ncols, row, rsz, or_ignore);
 }
