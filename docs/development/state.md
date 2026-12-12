@@ -9,6 +9,9 @@
 
 ## Current
 
+> **v1.17.2 (2026-12-12)** — `jsonl_read` asks for at most 1 GiB per read (macOS refused a count over INT_MAX, Windows
+> wrapped 2^32 to 0); 2,502 assertions. Before it:
+>
 > **v1.17.1 (2026-12-11)** — **a P(-1) audit of all twelve modules: rows lost or written into another table, a
 > mistyped `WHERE` that emptied a table, a kill between two writes; `UPDATE` / `DELETE` use the indexes; byte loops
 > gone.** Patch release on the same cyrius 6.7.18. Closes bhava's issue (a `STR` holding a NUL), both open sit requests
@@ -20,7 +23,7 @@
 > ([ADR-0007](../adr/0007-data-page-owner.md)), so writers can follow an index; a B-tree split is one write to the tree;
 > every autocommit statement killed at any page write leaves every row findable. Instructions: `INSERT` 4.6× fewer,
 > point `SELECT` 5.1×, a filtered scan 31×, `SELECT *` 14×. sit's table on disk: 10,000 inserts in a transaction
-> 3,534 → 201 ms, 4,000 updates 5,497 → 183 ms. **2,497 assertions** (was 2,224), the same on aarch64 under
+> 3,534 → 201 ms, 4,000 updates 5,497 → 183 ms. **2,502 assertions** (2,497 at 1.17.1, 2,224 before), the same on aarch64 under
 > `qemu-aarch64`. Binary **249,720 B** DCE-on (+16,952). Breaking: see CHANGELOG [1.17.1].
 >
 > **v1.17.0 (2026-12-07)** — **every open issue closed: named indexes and an ordered index walk, failed page writes
@@ -593,7 +596,7 @@ the tree stood at 8,111 at v1.14.3, and the sweep removed 16 lines net.
 
 ## Tests / Fuzz / Bench
 
-- **Unit**: `tests/tcyr/patra.tcyr` — **2497 / 2497** assertions pass under
+- **Unit**: `tests/tcyr/patra.tcyr` — **2502 / 2502** assertions pass under
   cyrius 6.7.18 (v1.17.1; plus 6 / 6 in `tests/tcyr/patra_raw_include.tcyr`, which CI runs from a
   manifest-less staging dir, and 18 / 18 in `tests/tcyr/patra_uninit.tcyr`, a process that never calls
   `patra_init`, its own CI step since v1.16.1 — 24 / 24 since v1.17.0, which calls the six write entry points on a 0 handle), and 2497 / 2497 on aarch64 under `qemu-aarch64` (by hand, v1.17.1;
@@ -805,6 +808,7 @@ written by an older patra, which does not read that half.
 
 | Version | Date | Summary |
 |---------|------|---------|
+| 1.17.2 | 2026-12-12 | **`jsonl_read` asks for at most 1 GiB per read** (`_pt_rw_chunk`): macOS refused a count over INT_MAX and Windows wrapped 2^32 to 0, so a file over 2 GiB read nothing. Found by cyrius 6.7.19. 2,502 assertions. |
 | 1.17.1 | 2026-12-11 | **A P(-1) audit: rows lost or in the wrong table, a mistyped `WHERE`, a kill between two writes; `UPDATE` / `DELETE` by index; byte loops gone.** bhava's issue, sit's two requests and ten roadmap items closed. Breaking: anything after a statement is `PATRA_ERR_SYNTAX`; a `STR` holding a NUL is `PATRA_ERR_PARAM`; `SUM` past an i64 fails; an ALTER needs room for a second copy of the table. Data pages and B-tree nodes name their owner ([ADR-0007](../adr/0007-data-page-owner.md)); one checked walk over a table's pages ([note 006](../architecture/006-data-page-chains.md)). `INSERT` 203,361 → 43,822 instructions, point `SELECT` 193,559 → 37,881, `SELECT *` of 1,000 rows 15.9 M → 1.1 M; WAL syncs of 1,000 inserts in a transaction 169 → 3. **2,497 assertions**, 46 benchmarks. Binary 249,720 B DCE-on. |
 | 1.17.0 | 2026-12-07 | **Every open issue closed: named indexes and an ordered index walk, failed page writes reported, private files; cyrius 6.7.10 → 6.7.18.** Seven consumer filings (sit 1.12.2 ×2, majra 2.12.3, agnostic ×4). `CREATE INDEX name ON t (col)` adds up to seven named indexes beside the primary, maintained by every write ([ADR-0006](../adr/0006-named-indexes-beside-the-primary.md)); `ORDER BY <indexed INT> … LIMIT n` walks the index and stops (agnostic's listing 306× fewer instructions); a file with a named index is version 2. No write statement reports success over a failed page write (swept: 1,727 bad children with only `tbl_insert` fixed, none after); a failed before-image read refused; files `0600`, WAL mode follows, descriptors close-on-exec; the WAL path freed; an over-length STR literal refused. **2,224 assertions**, 46 benchmarks. Binary 232,768 B DCE-on. |
 | 1.16.6 | 2026-10-19 | **A negative BYTES / TEXT length: `patra_insert_row` and `patra_bind_text` refuse it, and a stored one reads as length -1, `PATRA_ERR_PAGE`.** cyrius issue `2026-10-18-patra-negative-bytes-ref-length-answered-raw`, both answers the cyrius maintainer's decisions (cyrius 6.7.16 open): `patra_insert_row` / `_or_ignore` answer `PATRA_ERR_PARAM` for a negative length before anything is written (OR IGNORE before its key probe; they stored it, `PATRA_OK`), and `_rs_materialize` bounds a ref's length from below too, so a stored negative length reads -1 from the getters (was the stored value) and `PATRA_ERR_PAGE` from the reads. The release review's find, answered by the same decision extended (cyrius 6.7.16 fold wave): `patra_bind_text` answers `PATRA_ERR_PARAM` for a negative length and stores nothing, so the placeholder keeps what it held (it stored it: a prepared `INSERT` / `UPDATE` wrote it — a TEXT cell kept it, a STR cell was emptied — and a `WHERE` matched no row). New `test_negative_length_insert_refused` (+87), `test_negative_ref_length_read_refused` (+100) and `test_negative_bind_text_refused` (+136), **2,075**; aarch64 2,075 / 2,075 under `qemu-aarch64`. Pin 6.7.10 unchanged. |
