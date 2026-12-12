@@ -13056,6 +13056,13 @@ fn main() {
     test_cache_coherence();
 
     cleanup();
+    # 1.17.2: jsonl_read asks for at most 1 GiB per read (macOS refuses a count over INT_MAX; Windows takes a
+    # 32-bit count, so 2^32 wrapped to 0). cyrius issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md.
+    assert_eq(_pt_rw_chunk(0), 0, "_pt_rw_chunk: 0");
+    assert_eq(_pt_rw_chunk(4096), 4096, "_pt_rw_chunk: a small request is itself");
+    assert_eq(_pt_rw_chunk(1073741824), 1073741824, "_pt_rw_chunk: exactly 1 GiB");
+    assert_eq(_pt_rw_chunk(2147483648), 1073741824, "_pt_rw_chunk: INT_MAX + 1, 1 GiB");
+    assert_eq(_pt_rw_chunk(4294967296), 1073741824, "_pt_rw_chunk: 2^32, 1 GiB (it wrapped to 0 on Windows)");
     return assert_summary();
 }
 

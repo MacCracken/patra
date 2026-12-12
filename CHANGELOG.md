@@ -5,6 +5,21 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.2] - 2026-12-12 — `jsonl_read` asks for at most 1 GiB per read
+
+### Fixed
+
+- **`jsonl_read` reads a file over 2 GiB on macOS and Windows.** It handed the whole remainder to one `read`. macOS
+  refuses a count over INT_MAX (EINVAL) and Windows' ReadFile takes a 32-bit count, so a 2^32 request wrapped to 0:
+  the read failed or moved nothing, and the result was 0 (a failed read) or empty. Each request is now
+  `_pt_rw_chunk(n)`, at most 1 GiB, as cyrius's `lib/io.cyr` does since 6.7.19 (`_io_rw_chunk`). Found by cyrius
+  6.7.19's iotls lane (cyrius `docs/development/issues/2026-12-11-fold-io-loops-pass-one-request-over-int-max.md`).
+  Rows: `tests/tcyr/patra.tcyr` +5 (0, 4096, exactly 1 GiB, INT_MAX + 1, 2^32), red with the cap removed; 2,502 / 2,502.
+
+### Changed
+
+- Nothing else: the public API, the file format and the pin (cyrius 6.7.18) are unchanged.
+
 ## [1.17.1] - 2026-12-11 — a deep audit: a rolled-back INSERT's page, a mistyped WHERE, a kill between two writes; UPDATE and DELETE use the indexes; byte loops gone
 
 Patch release. A P(-1) sweep over all twelve modules: every line of `src/` read, each suspicion reproduced on
