@@ -27,9 +27,8 @@ Own the database. Zero deps. Pure Cyrius. SQL + B-tree + JSONL in a single `incl
 
 > Volatile state lives in [`docs/development/state.md`](docs/development/state.md) —
 > current version, binary sizes, test/assertion counts, in-flight slots, recent
-> shipped releases, consumers, verification hosts. Refreshed every release
-> (ideally bumped by the release post-hook). Historical release narrative
-> lives in [`docs/development/completed-phases.md`](docs/development/completed-phases.md)
+> shipped releases, consumers, verification hosts. Refreshed by hand in every
+> release commit. Historical release narrative lives in [`docs/development/completed-phases.md`](docs/development/completed-phases.md)
 > and [`CHANGELOG.md`](CHANGELOG.md).
 >
 > This file (`CLAUDE.md`) is durable rules only. See
@@ -82,14 +81,13 @@ cyrius distlib                               # regenerate dist/patra.cyr from [l
 - **Do not add Cyrius stdlib includes in individual src files** — `lib.cyr` manages all includes; the manifest resolves stdlib
 - **Do not call `syscall(…)` or pass numeric `open(2)` flags** — anywhere in `src/`, `tests/`, `fuzz/`, `programs/`. Use the stdlib wrapper — `lib/io.cyr`'s `x*` / `file_*` wherever one exists (the bare path wrappers `sys_unlink` / `sys_open` / `sys_mkdir` / … take a length on agnos), otherwise `sys_*`, `random_bytes`, `clock_epoch_secs`, `src/file.cyr`'s `_pt_fdatasync` — and spell flags as `O_*`. CI's "No raw syscalls or numeric open flags" step enforces both
 - **Do not copy a stdlib ABI constant into patra** (`SYS_*`, `O_*`, `LOCK_*`, flag bits) — include the stdlib module that defines it; per-target values differ and a private copy is correct on one target only
-- **Do not use `break` in while loops with `var` declarations** — unreliable; use flag + `continue` instead
 - **Do not hardcode toolchain versions in CI YAML** — the `cyrius = "X.Y.Z"` pin in `cyrius.cyml` is the only source of truth
 - **Do not add a mutable process global to a writer path** — statements inside a transaction skip the statement mutex, so writers on different databases run concurrently. Per-call state goes on the stack, per-statement results in a TLS slot ([ADR-0005](docs/adr/0005-writer-state-per-call-or-thread.md))
 - **A write that changes rows maintains every index slot** — slot 0 the primary, the named indexes after it (`_ix_*` in `src/table.cyr`, [ADR-0006](docs/adr/0006-named-indexes-beside-the-primary.md)). A file with a named index is header version 2; never write one an older patra could open
 - **Write the new page before what points at it; free the old one after the write that stops naming it** — and never discard `page_write`'s result where a failure leaves damage ([architecture note 005](docs/architecture/005-failed-statement-free-list.md)); the write-failure sweep in `tests/tcyr/patra.tcyr` checks it
 - **Read a table's data pages only through `_dp_walk` / `_dp_step`, and look at `DW_ERR` after the loop; write none without `_dp_stamp`** ([architecture note 006](docs/architecture/006-data-page-chains.md)); the read-failure sweep checks it
 - **A row's index entries go in before the row and come out after the page that stops holding it is written; an index chooses a page to write only if `_dp_owned` answers 1** ([architecture note 006](docs/architecture/006-data-page-chains.md), [ADR-0007](docs/adr/0007-data-page-owner.md)) — the kill sweep checks it
-- **Clear and copy pages, rows and result buffers with `_pt_zero` / `_pt_copy`**, not the stdlib's `memset` / `memcpy`, which go byte by byte
+- **Clear and copy pages, rows and result buffers with `_pt_zero` / `_pt_copy`**, not the stdlib's `memset` / `memcpy` (byte loops when these were written; cyrius 6.7.19 made them word-at-a-time, and which is faster now has not been measured)
 - **A failure path that wrote a page must commit the header or give the page back** — every statement re-reads the header, and a written page left on the on-disk free list is handed out again. Giving a page back must not allocate ([architecture note 005](docs/architecture/005-failed-statement-free-list.md)); the statement sweep in `tests/tcyr/patra.tcyr` checks it
 
 ## Process
@@ -183,19 +181,15 @@ src/
 
 ## Cyrius Conventions
 
-- All struct fields are 8 bytes (i64), accessed via `load64` / `store64` with offset
+- Records are laid out by hand in 8-byte slots (i64), read and written with `load64` / `store64` at an offset; patra declares no `struct`
 - Heap allocation via `fl_alloc()` / `fl_free()` (freelist) for data with individual lifetimes
 - Bump allocation via `alloc()` for long-lived data (vec, str internals)
-- Enum values for constants — don't consume `gvar_toks` slots (4,096 initialized globals limit)
-- Heap-allocate large buffers — `var buf[256000]` bloats the binary by 256KB
-- `break` in while loops with `var` declarations is unreliable — use flag + `continue`
-- No negative literals — write `(0 - N)` not `-N`
-- No mixed `&&` / `||` in one expression — nest `if` blocks instead
+- Enum values for constants — const-folded, so they need no initializer at run time
+- Heap-allocate large buffers — a local array past the frame budget gets static storage, one buffer shared by every call and every thread (the compiler warns)
+- `var` is block-scoped — one declared in an `if` or loop body is not visible after it
 - `match` is reserved — don't use as a variable name
-- `return;` without value is invalid — always `return 0;`
-- All `var` declarations are function-scoped — no block scoping
-- Max limits per compilation unit: 4,096 variables, 1,024 functions, 4,096 initialized globals
-- Counting rule: only a top-level `var NAME = <non-literal>;` (call / identifier / expression initializer) consumes an initialized-globals slot; a bare integer-literal init (`var x = 42;`) takes the static-init fast path and enum members are const-folded, so neither counts. See the cyrius guide's **Global Initializers** section (`docs/guides/cyrius-guide.md` in the cyrius repo)
+- `break` beside a `var`, negative literals, `&&` mixed with `||` (`&&` binds tighter) and a bare `return;` all work on the pinned toolchain. The older forms in `src/` (`(0 - N)`, flag + `continue`) need no rewriting
+- The compiler's per-unit limits are out of patra's reach (cyrius 6.7.21: 131,072 functions; 1,048,576 globals, enum members and arrays together)
 
 ## CI / Release
 
@@ -207,7 +201,7 @@ src/
   - `.github/workflows/ci.yml` — build, lint, test, fuzz, bench, integration; reusable via `workflow_call`
   - `.github/workflows/release.yml` — version gate → CI gate → DCE build → artifacts (source tarball, bundled `dist/patra.cyr`, DCE demo binary, SHA256SUMS)
 - **Concurrency**: CI uses `cancel-in-progress: true` keyed on workflow + ref
-- **State sync**: release post-hook should bump `docs/development/state.md` (version, binary size, test/bench counts, latest release row). If the hook doesn't, fix the hook — don't hand-maintain state
+- **State sync**: there is no release hook. Refresh `docs/development/state.md` (version, binary size, test/bench counts, latest release row) by hand in the release commit; CI fails when the numbers it derives from the build disagree
 - **Version bump — no script.** `VERSION` is the single source of truth;
   `cyrius.cyml package.version` derives from it via `${file:VERSION}`, so there
   is exactly one file to edit. The old `scripts/version-bump.sh` was removed
