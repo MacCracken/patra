@@ -5,6 +5,37 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.3] - 2026-12-18 — on agnos, a flush of an fd that is no file is no failure
+
+### Fixed
+
+- **`jsonl_append` to the console, a pipe or a socket answers `PATRA_OK` on agnos 1.57.18 or later, built by cyrius
+  6.7.22 or later.** There `xfsync` is fsync#115 of the one fd, and answers a bare -1 for a failed flush and for an fd
+  that is no file alike; before, it was sync#12, always 0. `_pt_fdatasync`'s agnos arm read every negative answer as a
+  failed flush, so the append answered `PATRA_ERR_IO` for a record it had written. On a negative answer it now asks the
+  fd's kind (`sys_fd_kind`) and answers 0 for a kind that is known and is not `FDK_FILE`. A file's failed flush, and an
+  fd whose kind the kernel does not know, stay errors. A regular file was never affected. Found by cyrius 6.7.22's
+  agnos lane. Shown against that stdlib under its scripted fake agnos kernel, the console / a file / a file whose flush
+  fails: 1.17.2 answers 1 0 1, this 0 0 1. It has not run on a live agnos.
+  patra has no other sync with this shape: every one goes through `_pt_fdatasync`, and the rest are of a database, its
+  WAL or a directory. No other target changes: the x86_64 and Windows builds of the demo and the suite are
+  byte-identical with and without the change.
+  Rows: `tests/agnos_flush.cyr`, 16 / 16, a new CI step. It compiles the real `src/` with its agnos arms over the Linux
+  stdlib, the file answering for agnos's flush and fd kinds; with the fix reverted 5 rows fail. The same step
+  cross-builds the demo for agnos, where a name the pinned stdlib lacks is a compile error.
+
+### Changed
+
+- cyrius pin 6.7.18 → **6.7.21**. `sys_fd_kind` and `FDK_FILE` are in it; nothing here needs 6.7.22. No source line
+  changed for the move. `cyrius.lock` holds 33 files (`lib/alloc_scope.cyr` is new in the closure, 28 of the other 32
+  changed); the folded sakshi is 2.7.1 (was 2.5.10). Demo 178,448 B DCE-on / 302,960 B DCE-off (was 249,720 / 384,888 on
+  6.7.18).
+- The public API and the file format are unchanged.
+
+Gates, all on 6.7.21: 2,502 / 2,502 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 8 / 8 fuzz ·
+libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` 2,502 / 2,502 and 24 / 24; the Windows
+build 2,334 / 2,334 and 24 / 24 under wine and on Windows hardware (cass); fuzz, libro and vidya pass on each.
+
 ## [1.17.2] - 2026-12-12 — `jsonl_read` asks for at most 1 GiB per read
 
 ### Fixed

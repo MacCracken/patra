@@ -1,0 +1,97 @@
+# agnos_flush.cyr -- patra's agnos arm of the flush, run on Linux (1.17.3)
+#
+# agnos's fsync#115 (cyrius 6.7.22 on an agnos 1.57.18 kernel) answers a bare -1 for a
+# failed flush and for an fd that is no file — the console, a pipe, a socket — alike.
+# _pt_fdatasync's agnos arm tells them apart by the fd's kind; before 1.17.3 it did not,
+# and jsonl_append answered PATRA_ERR_IO for a record it had written to the console.
+#
+# Nothing in this repo runs an agnos binary, so CI compiles the real src/ with its agnos
+# arms over the Linux stdlib: it copies src/ to a staging directory with two names
+# changed, CYRIUS_TARGET_AGNOS to PATRA_AGNOS_ARM (defined here, so the stdlib keeps its
+# Linux arms) and xfsync to _ag_xfsync, and runs this file there as a .tcyr. It is not a
+# .tcyr in the repo because it cannot compile beside an unstaged src/.
+#
+# This file is agnos's side: what the flush and the fd's kind answer. Whether the real
+# agnos stdlib has sys_fd_kind and FDK_FILE is the same CI step's `--agnos` build.
+#
+# Mutation check: with `return xfsync(fd);` back in the agnos arm, the console, pipe and
+# socket rows fail (5 rows).
+
+#define PATRA_AGNOS_ARM
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/scratch_path.cyr"
+
+# The stdlib declares the kinds for agnos only. patra compares with FDK_FILE by name, so
+# the numbers here are this file's own.
+enum AgKind { FDK_CONSOLE = 101; FDK_FILE = 102; FDK_PIPE = 104; FDK_SOCKET = 106; }
+
+var _ag_sync = 0;       # what the flush answers
+var _ag_kind = 0;       # what the fd's kind is
+var _ag_asked = 0;      # how often it was asked
+
+fn _ag_xfsync(fd): i64 { return _ag_sync; }
+fn sys_fd_kind(fd): i64 { _ag_asked = _ag_asked + 1; return _ag_kind; }
+
+fn _ag(sync, kind): i64 {
+    _ag_sync = sync;
+    _ag_kind = kind;
+    _ag_asked = 0;
+    return 0;
+}
+
+var _apath = _scr("/tmp/patra_agnos_flush_test.patra");
+
+fn main() {
+    alloc_init();
+    fl_init();
+    patra_init();
+
+    test_group("the staged build has patra's agnos arms");
+    assert_eq(_pt_lock_optional(), 1, "PATRA_AGNOS_ARM reached src/");
+
+    var pf[16];
+    assert_eq(sys_pipe(&pf), 0, "a pipe");
+    var rfd = load32(&pf);
+    var wfd = load32(&pf + 4);
+    var got[16];
+
+    test_group("jsonl_append to an fd that is no file: the flush's -1 is not a failure");
+    _ag(0 - 1, FDK_PIPE);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_OK, "a pipe");
+    assert_eq(sys_read(rfd, &got, 16), 3, "and the record was written");
+    _ag(0 - 1, FDK_CONSOLE);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_OK, "the console");
+    _ag(0 - 1, FDK_SOCKET);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_OK, "a socket");
+    assert_eq(_pt_fdatasync(wfd), 0, "_pt_fdatasync itself answers 0");
+    assert_eq(_ag_asked, 2, "the kind is asked once a flush");
+
+    test_group("a failed flush stays a failure");
+    _ag(0 - 1, FDK_FILE);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_ERR_IO, "a file's");
+    _ag(0 - 1, 0 - 1);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_ERR_IO, "an fd whose kind the kernel does not know");
+    _ag(0 - 1, 0);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_ERR_IO, "a kind of 0 names nothing");
+    _ag(0, FDK_FILE);
+    assert_eq(jsonl_append(wfd, "{}", 2), PATRA_OK, "a flush that succeeds is 0");
+    assert_eq(_ag_asked, 0, "and the kind is not asked");
+
+    test_group("a database's failed flush is reported");
+    xunlink(_apath);
+    var db = patra_open(_apath);
+    assert(db != 0, "open");
+    assert_eq(patra_exec(db, "CREATE TABLE t (a INT)"), PATRA_OK, "create");
+    _ag(0 - 1, FDK_FILE);
+    assert_eq(patra_exec(db, "INSERT INTO t VALUES (1)"), PATRA_ERR_IO, "the statement reports it");
+    _ag(0, FDK_FILE);
+    patra_close(db);
+    xunlink(_apath);
+
+    return assert_summary();
+}
+
+var exit_code = main();
+sys_exit(exit_code);

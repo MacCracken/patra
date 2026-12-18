@@ -163,6 +163,25 @@ jobs:
           cp tests/tcyr/patra_raw_include.tcyr "$T/tests/tcyr/"
           (cd "$T" && cyrius test tests/tcyr/patra_raw_include.tcyr)
 
+      - name: agnos's flush arm (run on Linux) and the agnos cross-build
+        # No runner executes an agnos binary, so _pt_fdatasync's agnos arm is run
+        # here: the real src/ compiled with its agnos arms over the Linux stdlib,
+        # from a staging copy with two names changed, and tests/agnos_flush.cyr
+        # answering for agnos (1.17.3; its header says why each name). With the fd's
+        # kind not asked, five rows fail. The stdlib's own sys_fd_kind and FDK_FILE
+        # are what the `--agnos` build checks: a name the pinned peer lacks is a
+        # compile error there.
+        run: |
+          T=$(mktemp -d)
+          mkdir -p "$T/src" "$T/tests"
+          for f in src/*.cyr; do
+            sed -E -e 's/CYRIUS_TARGET_AGNOS/PATRA_AGNOS_ARM/g' -e 's/\bxfsync\(/_ag_xfsync(/g' "$f" > "$T/$f"
+          done
+          cp tests/scratch_path.cyr "$T/tests/"
+          cp tests/agnos_flush.cyr "$T/tests/agnos_flush.tcyr"
+          (cd "$T" && cyrius test --timeout 300 tests/agnos_flush.tcyr)
+          cyrius build --agnos programs/demo.cyr build/demo_agnos
+
       - name: Assert test count matches the documented count
         # Every release has hand-copied this number into several files, and it
         # has disagreed with reality before (CHANGELOG said 894 while the suite
