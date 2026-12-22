@@ -7301,6 +7301,141 @@ fn test_no_mutex_flock_deadlock() {
     xunlink(_dl_path);
 }
 
+# -- 1.17.5: no writer waits for a file with the statement mutex held --
+#
+# The row above covers a statement on the handle that is in the transaction. One
+# on another database, from the thread whose transaction the waiter waits for,
+# still met the mutex: main waited for the waiter, and the waiter for main.
+var _lw_path = _scr("/tmp/patra_lockwait.patra");
+var _lw_pathb = _scr("/tmp/patra_lockwait_b.patra");
+var _lw_a2 = 0;
+var _lw_b = 0;
+var _lw_started = 0;
+var _lw_waited = 0;
+var _lw_other = 0;
+
+fn _lw_waiter(arg): i64 {
+    _lw_started = 1;
+    if (patra_exec(_lw_a2, "INSERT INTO t VALUES (99, 99)") == PATRA_OK) { _lw_waited = 1; }
+    return 0;
+}
+
+fn _lw_writer(arg): i64 {
+    var ok = 0;
+    if (patra_exec(_lw_b, "INSERT INTO t VALUES (1, 1)") == PATRA_OK) { ok = ok + 1; }
+    var st = patra_prepare(_lw_b, "INSERT INTO t VALUES (2, 2)");
+    if (patra_exec_prepared(_lw_b, st) == PATRA_OK) { ok = ok + 1; }
+    patra_finalize(st);
+    _lw_other = ok;
+    return 0;
+}
+
+# Rows its thread put in: ctx [0] a handle on A, [8] one on B, [16] rows, [24] failures.
+fn _lw_many(ctx): i64 {
+    var bad = 0;
+    for (var i = 0; i < load64(ctx + 16); i = i + 1) {
+        if (patra_exec(load64(ctx), "INSERT INTO t VALUES (3, 4)") != PATRA_OK) { bad = bad + 1; }
+        if (patra_exec(load64(ctx + 8), "INSERT INTO t VALUES (5, 6)") != PATRA_OK) { bad = bad + 1; }
+    }
+    store64(ctx + 24, bad);
+    return 0;
+}
+
+fn _lw_clean(): i64 {
+    xunlink(_lw_path);
+    xunlink(_lw_pathb);
+    xunlink(_scr("/tmp/patra_lockwait.patra.wal"));
+    xunlink(_scr("/tmp/patra_lockwait_b.patra.wal"));
+    return 0;
+}
+
+fn test_waiting_writer_holds_nobody_up() {
+    test_group("a writer waiting for one database holds up none of another (1.17.5)");
+    _lw_clean();
+    var a = patra_open(_lw_path);
+    patra_exec(a, "CREATE TABLE t (id INT, v INT)");
+    _lw_a2 = patra_open(_lw_path);
+    _lw_b = patra_open(_lw_pathb);
+    patra_exec(_lw_b, "CREATE TABLE t (id INT, v INT)");
+
+    assert_eq(patra_begin(a), PATRA_OK, "a transaction on A");
+    patra_exec(a, "INSERT INTO t VALUES (1, 1)");
+    var th = thread_create(&_lw_waiter, 0);
+    while (_lw_started == 0) { sleep_ms(1); }
+    sleep_ms(100);                          # into its wait for A
+    # On a thread of its own, so that a failure is a row here and not a hang.
+    var tw = thread_create(&_lw_writer, 0);
+    var ms = 0;
+    while (_lw_other == 0 && ms < 5000) { sleep_ms(5); ms = ms + 5; }
+    assert_eq(_lw_waited, 0, "premise: a second handle's INSERT waits for A");
+    assert_eq(_lw_other, 2, "an INSERT and a prepared one on B go through (they waited for A, for ever)");
+    thread_join(tw);
+    # The waiter takes the mutex again before it goes on.
+    _patra_lock();
+    assert_eq(patra_commit(a), PATRA_OK, "A commits");
+    sleep_ms(50);
+    assert_eq(_lw_waited, 0, "the waiter runs under the mutex");
+    _patra_unlock();
+    thread_join(th);
+    assert_eq(_lw_waited, 1, "and goes on once it has it");
+    assert_eq(_wr_n(a, "SELECT COUNT(*) FROM t"), 2, "both of A's rows are there");
+
+    # Three threads, two of them on one handle, and another process taking A's
+    # lock over and over: a statement that went ahead when another on its handle
+    # had unlocked the file would run inside that process's transaction.
+    var pid = 0;
+    var rows = 200;
+    #ifdef CYRIUS_TARGET_LINUX
+    pid = sys_fork();
+    if (pid == 0) {
+        var c = patra_open(_lw_path);
+        var cbad = 0;
+        for (var i = 0; i < 150; i = i + 1) {
+            if (patra_begin(c) != PATRA_OK) { cbad = 1; }
+            if (patra_exec(c, "INSERT INTO t VALUES (7, 8)") != PATRA_OK) { cbad = 1; }
+            sleep_ms(1);
+            if (patra_commit(c) != PATRA_OK) { cbad = 1; }
+            # Long enough for the threads to get in, short of all of them.
+            var spin = 0;
+            while (spin < 20000) { spin = spin + 1; }
+        }
+        sys_exit(cbad);
+    }
+    #endif
+    var ctx[96];
+    var ths[24];
+    for (var k = 0; k < 3; k = k + 1) {
+        var x = &ctx + k * 32;
+        store64(x, _lw_a2);
+        if (k == 2) { store64(x, a); }
+        store64(x + 8, _lw_b);
+        store64(x + 16, rows);
+        store64(x + 24, 0 - 1);
+        store64(&ths + k * 8, thread_create(&_lw_many, x));
+    }
+    for (var k = 0; k < 3; k = k + 1) { thread_join(load64(&ths + k * 8)); }
+    var want = 2 + rows * 3;
+    #ifdef CYRIUS_TARGET_LINUX
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    assert_eq(load64(&st) & 0xFFFF, 0, "the other process's transactions all commit");
+    want = want + 150;
+    #endif
+    assert_eq(load64(&ctx + 24) + load64(&ctx + 56) + load64(&ctx + 88), 0, "every INSERT answers PATRA_OK");
+    assert_eq(_wr_n(a, "SELECT COUNT(*) FROM t"), want, "and is there: A");
+    assert_eq(_wr_n(_lw_b, "SELECT COUNT(*) FROM t"), 2 + rows * 3, "and B");
+    assert_eq(_sw_index_ok(a, "t", 1), 1, "A's index holds its rows, each once");
+    assert_eq(_sw_index_ok(_lw_b, "t", 1), 1, "and B's");
+    patra_close(a);
+    patra_close(_lw_a2);
+    patra_close(_lw_b);
+    _lw_a2 = 0;
+    _lw_b = 0;
+    _lw_clean();
+    return 0;
+}
+
 # -- 1.16.2: a failed fdatasync is reported, not taken for durability --
 #
 # Several sync calls discarded their result, so a failed sync was reported as a
@@ -13541,6 +13676,7 @@ fn main() {
     test_index_never_holds_too_few();
     test_dml_checks_the_rows_it_plans_on();
     test_freed_page_follows_a_free_one();
+    test_waiting_writer_holds_nobody_up();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

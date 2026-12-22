@@ -93,3 +93,27 @@ statements correct even if the `DB_TX` bookkeeping were ever wrong.
 
 This defect was written down as an action in the 2026-04-21 audit (§3.5) and
 never dispositioned or run; running it four months later is what found it.
+
+## Waiting for it, and the statement mutex (v1.17.5)
+
+An autocommit write holds the process-wide statement mutex (`_patra_mtx`) and
+takes `LOCK_EX`. A transaction holds `LOCK_EX` and takes the mutex, when its
+thread runs an autocommit statement on *another* database. Those are opposite
+orders, so **a thread that holds the mutex never waits for a file lock**.
+`_stmt_flock` (`src/lib.cyr`) asks with `LOCK_NB`; when another descriptor has the
+lock it lets the mutex go, waits, and takes it again. Until 1.17.5 it waited with
+the mutex held: a program with a transaction open on A, another thread waiting to
+write A, and a log written to B from inside the transaction, stopped for good.
+(1.14.0 had seen to the statements of the handle in the transaction, which take
+no mutex.)
+
+Property (2) is why that needs a second mutex. While a statement waits with the
+statement mutex let go, a second thread's statement **on the same handle** would
+take the lock with it — one descriptor, one lock — and its `LOCK_UN` would leave
+the first writing without one. `DB_MTX`, a cell in the handle, is held by an
+autocommit write from end to end, before anything else, so one statement at a
+time has the use of a handle's lock. The order is `DB_MTX`, the file's lock, the
+statement mutex.
+
+agnos keeps the plain wait: it runs one thread, and its `flock` does not say why a
+lock was refused, so "somebody has it" cannot be told from "no lock to be had".

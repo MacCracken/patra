@@ -34,7 +34,7 @@ include "src/btree.cyr"
 include "src/table.cyr"
 include "src/jsonl.cyr"
 
-# ── DB handle (96 bytes) ────────────────────
+# ── DB handle (104 bytes) ────────────────────
 #
 # DB_LAST_ID / DB_ROWS_AFFECTED are the write-readback fields added in
 # v1.11.3 (yeo-cy-test): the AUTOINCREMENT id of the most recent successful
@@ -56,13 +56,17 @@ include "src/jsonl.cyr"
 # marks the failed pages clean, so a later fdatasync returns 0 over the lost
 # writes. patra_flush, patra_set_sync_mode and patra_close keep returning
 # PATRA_ERR_IO for the handle. Reopening the database clears it.
+#
+# DB_MTX (v1.17.5) is a mutex cell (lib/sync.cyr: zeroed is free), held by an
+# autocommit write statement for as long as it runs (_stmt_lock).
 enum DbOff {
     DB_FD = 0; DB_HDR = 8; DB_PATH = 16; DB_TX = 24;
     DB_SYNC_MODE = 32; DB_BATCH_PENDING = 40;
     DB_LAST_ID = 48; DB_ROWS_AFFECTED = 56;
     DB_LP_IDX = 64; DB_LP_PAGE = 72; DB_LP_GEN = 80;
     DB_SYNC_ERR = 88;
-    DB_SZ = 96;
+    DB_MTX = 96;
+    DB_SZ = 104;
 }
 
 # 1.8.0 group-commit modes. FULL = fdatasync after every mutating exec
@@ -492,6 +496,7 @@ fn patra_open(path): i64 {
     store64(db + DB_LP_PAGE, 0);
     store64(db + DB_LP_GEN, 0);
     store64(db + DB_SYNC_ERR, 0);
+    store64(db + DB_MTX, 0);
     # 1.14.0: register this fd's database identity for the shared page cache,
     # which is keyed on (dbid, page) so two databases in one process cannot
     # serve each other's pages. The id is on disk by now — recovery above
@@ -1964,10 +1969,35 @@ fn _tx_unlock(db, fd): i64 {
 
 # Writers. On failure the lock is released and the error returned; the caller
 # returns it as is.
-fn _db_lock_ex(db): i64 {
+fn _db_lock_ex(db): i64 { return _db_locked_ex(db, _stmt_flock(db)); }
+
+# Take the file lock for a write statement, which holds the statement mutex
+# (_stmt_lock) — and never wait for the one with the other held (1.17.5; see LOCK
+# ORDER below). Only a lock that is not to be had at once lets the mutex go.
+# Nothing else changes this descriptor's lock meanwhile: the statement holds its
+# handle's own mutex, DB_MTX, throughout.
+#
+# In a transaction no mutex is held, and the lock already is. agnos runs one
+# thread, and does not say why a lock was refused.
+fn _stmt_flock(db): i64 {
+    var fd = _db_fd(db);
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (load64(db + DB_TX) == 0) {
+        var lk = _pt_flock(fd, LOCK_EX + LOCK_NB);
+        if (_pt_flock_contended(lk) == 0) { return lk; }
+        _patra_unlock();
+        lk = patra_lock_ex(fd);
+        _patra_lock();
+        return lk;
+    }
+    #endif
+    return patra_lock_ex(fd);
+}
+
+# The rest of a writer's entry, `lk` being what taking the file lock answered.
+fn _db_locked_ex(db, lk): i64 {
     var fd = _db_fd(db);
     var hdr = _db_hdr(db);
-    var lk = patra_lock_ex(fd);
     var rr = _pc_refresh(fd, hdr);
     # Inside the handle's transaction the lock stays with the transaction; with
     # no lock acquired there is nothing to release. Either way, report rr.
@@ -2069,7 +2099,7 @@ fn patra_begin(db): i64 {
     var wpath = load64(db + DB_PATH);
     # 1.16.0: recover an orphaned WAL BEFORE wal_start, whose O_TRUNC would
     # otherwise destroy it and make the dead transaction's pages permanent.
-    var lk = _db_lock_ex(db);
+    var lk = _db_locked_ex(db, patra_lock_ex(fd));       # no mutex is held: wait
     if (lk != PATRA_OK) { return lk; }
     # 1.14.0: PROPAGATE wal_start's failure. This return was discarded and
     # patra_begin unconditionally reported PATRA_OK, which made a WAL that
@@ -2206,10 +2236,13 @@ fn _tbl_open(fd, hdr, tname, tnlen, o_idx, o_spg, o_schema): i64 {
 
 # ── Statement-mutex reentrancy for explicit transactions (1.14.0) ──────
 #
-# ⚠ LOCK ORDER. Statement entry points take `_patra_mtx` and then block on the
-# file's flock inside the impl; patra_begin takes the flock with no mutex.
-# Those are opposite orders, and with two handles on ONE file in one process
-# they deadlocked the process permanently:
+# ⚠ LOCK ORDER: the handle's mutex, the file's lock, the statement mutex. A
+# thread that holds `_patra_mtx` never waits for a file lock (1.17.5).
+#
+# Statement entry points took `_patra_mtx` and then blocked on the file's flock
+# inside the impl; patra_begin takes the flock with no mutex. Those are opposite
+# orders, and with two handles on ONE file in one process they deadlocked the
+# process permanently:
 #
 #   T1  patra_begin(h1)      -> holds LOCK_EX on the file
 #   T2  patra_exec(h2)       -> takes _patra_mtx, then BLOCKS on LOCK_EX
@@ -2226,16 +2259,42 @@ fn _tbl_open(fd, hdr, tname, tnlen, o_idx, o_spg, o_schema): i64 {
 # that span touches is still protected across handles and processes by the
 # exclusive flock patra_begin holds for its duration.
 #
+# ⚠ That cured the third step on h1 only. With T1's third step an autocommit
+# statement, or a patra_prepare, on ANOTHER database, T1 still waited for the
+# mutex T2 held, and T2 for the file T1 had locked: until 1.17.5 a program that
+# writes a log to a second database inside a transaction could stop for good. And
+# with no transaction in the process at all, one writer waiting for another
+# process's lock on one file held up every writer of every other. The mutex is
+# now taken after the file's lock, as _stmt_flock says, so nothing waits for a
+# file while holding it.
+#
+# DB_MTX comes first of all, and gives a handle's lock to one statement at a
+# time. A handle has one descriptor, and one unlock releases it whoever took it
+# (architecture note 002): with the statement mutex let go for the wait, a second
+# thread's statement on the same handle would have unlocked the file under this
+# one. It adds no cycle. Its holder waits for its own file only, so to wait for
+# DB_MTX is to wait for that file, as the statement would have to anyway.
+#
 # ⚠ The obvious alternative — have patra_begin hold `_patra_mtx` for the whole
 # span, giving one global order — was implemented and REVERTED: it serializes
 # transactions across *different* databases too, so two handles on two files
 # can no longer interleave transactions at all, which deadlocks a single thread
 # that opens a transaction on each. Do not re-apply it.
+#
+# 1 when the locks were taken, which _stmt_unlock is told; 0 in a transaction.
 fn _stmt_lock(db): i64 {
     if (db != 0) {
         if (load64(db + DB_TX) != 0) { return 0; }
+        mutex_lock(db + DB_MTX);
     }
     _patra_lock();
+    return 1;
+}
+
+fn _stmt_unlock(db, held): i64 {
+    if (held == 0) { return 0; }
+    _patra_unlock();
+    if (db != 0) { mutex_unlock(db + DB_MTX); }
     return 0;
 }
 
@@ -2287,12 +2346,10 @@ fn _stmt_tx_check(db, mark, r): i64 {
 
 # Execute a DDL/DML SQL statement
 fn patra_exec(db, sql): i64 {
-    var _tx = 0;
-    if (db != 0) { _tx = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk, _patra_exec_impl(db, sql));
-    if (_tx == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 
@@ -3590,16 +3647,11 @@ enum BindOff {
 # The handle owns a copy of the SQL string; safe to free the input
 # immediately after this call. Caller must patra_finalize when done.
 # Tokenize + parse SQL once and return an opaque, reusable stmt handle.
+#
+# 1.17.5: it takes no lock. Everything it writes is this thread's (the parse
+# scratch) or its own (the stmt), as in patra_query, and it does not touch the
+# file; it waited for the statement mutex.
 fn patra_prepare(db, sql): i64 {
-    var _tx = 0;
-    if (db != 0) { _tx = load64(db + DB_TX); }
-    _stmt_lock(db);
-    var r = _patra_prepare_impl(db, sql);
-    if (_tx == 0) { _patra_unlock(); }
-    return r;
-}
-
-fn _patra_prepare_impl(db, sql): i64 {
     if (db == 0) { return 0; }
     if (sql == 0) { return 0; }
     var slen = strlen(sql);
@@ -3723,12 +3775,10 @@ fn _apply_binds(stmt): i64 {
 
 # Execute a prepared DDL/DML statement, skipping tokenize + parse.
 fn patra_exec_prepared(db, stmt): i64 {
-    var _tx = 0;
-    if (db != 0) { _tx = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk, _patra_exec_prepared_impl(db, stmt));
-    if (_tx == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 
@@ -3753,9 +3803,7 @@ fn patra_exec_prepared(db, stmt): i64 {
 # `out_id` if non-zero. Use instead of patra_exec_prepared + patra_last_insert_id
 # when concurrent writers share the handle.
 fn patra_insert_returning(db, stmt, out_id): i64 {
-    var _txi = 0;
-    if (db != 0) { _txi = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk, _patra_exec_prepared_impl(db, stmt));
     if (out_id != 0) {
@@ -3763,7 +3811,7 @@ fn patra_insert_returning(db, stmt, out_id): i64 {
         if (r == PATRA_OK) { id = load64(db + DB_LAST_ID); }
         store64(out_id, id);
     }
-    if (_txi == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 
@@ -3772,9 +3820,7 @@ fn patra_insert_returning(db, stmt, out_id): i64 {
 # `out_affected` if non-zero. The race-free pairing of patra_rows_affected for
 # concurrent UPDATE / DELETE under a shared handle.
 fn patra_exec_returning(db, stmt, out_affected): i64 {
-    var _txe = 0;
-    if (db != 0) { _txe = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk, _patra_exec_prepared_impl(db, stmt));
     if (out_affected != 0) {
@@ -3782,7 +3828,7 @@ fn patra_exec_returning(db, stmt, out_affected): i64 {
         if (r == PATRA_OK) { n = load64(db + DB_ROWS_AFFECTED); }
         store64(out_affected, n);
     }
-    if (_txe == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 
@@ -4063,13 +4109,11 @@ fn patra_result_free(rs): i64 {
 # 0 address, or a STR holding a NUL; nothing is written for any of them.
 # Programmatic row insert; the only path that can write BYTES columns.
 fn patra_insert_row(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens): i64 {
-    var _tx = 0;
-    if (db != 0) { _tx = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk,
       _patra_insert_row_impl(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens, 0));
-    if (_tx == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 
@@ -4084,13 +4128,11 @@ fn patra_insert_row(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, 
 # A value patra_insert_row refuses is refused before the probe.
 # [consumer: sit — collapses the pre-flight SELECT on its object-ingest path.]
 fn patra_insert_row_or_ignore(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens): i64 {
-    var _tx = 0;
-    if (db != 0) { _tx = load64(db + DB_TX); }
-    _stmt_lock(db);
+    var held = _stmt_lock(db);
     var _mk = _stmt_tx_mark(db);
     var r = _stmt_tx_check(db, _mk,
       _patra_insert_row_impl(db, tname, tnlen, ncols, types, ivals, sptrs, slens, bptrs, blens, 1));
-    if (_tx == 0) { _patra_unlock(); }
+    _stmt_unlock(db, held);
     return r;
 }
 

@@ -222,8 +222,8 @@ one process or several.
 - **Across threads: per-thread scratch and one writer mutex.** The token array,
   parse buffer and page slab are in thread-local slots
   ([note 001](001-thread-local-scratch.md)), so `SELECT`s run in parallel.
-  Autocommit writes hold a process-wide mutex; statements inside a transaction do
-  not ([ADR-0005](../adr/0005-writer-state-per-call-or-thread.md)), which is why a
+  Autocommit writes hold a process-wide mutex, though not while they wait for a
+  file's lock (v1.17.5); statements inside a transaction do not hold it ([ADR-0005](../adr/0005-writer-state-per-call-or-thread.md)), which is why a
   writer's working state is per call or per thread.
 - **A handle must not be shared between threads**: its header buffer and file
   offset are not protected. An explicit `patra_begin … patra_commit` belongs to
