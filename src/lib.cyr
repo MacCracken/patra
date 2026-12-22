@@ -1828,7 +1828,7 @@ fn _exec_create_index(db): i64 {
         for (var xk = 1; xk <= nn; xk = xk + 1) {
             if (xslot == 0) {
                 var xe = _ix_ent(schema, xk);
-                if (strlen(xe + SCH_XIDX_NAME) == xn_len) {
+                if (_slot_len(xe + SCH_XIDX_NAME, SCH_XIDX_NAME_MAX) == xn_len) {
                     if (memeq(xe + SCH_XIDX_NAME, xn_ptr, xn_len)) { xslot = xk; }
                 }
             }
@@ -2471,9 +2471,10 @@ fn _ob_validate(schema, ncols): i64 {
     return PATRA_OK;
 }
 
+# Two STR slots, up to the first NUL or the slots' end (1.17.5, _slot_len).
 fn _strcmp_nn(a, b): i64 {
     var i = 0;
-    while (1) {
+    while (i < COL_STR_SZ) {
         var ca = load8(a + i);
         var cb = load8(b + i);
         if (ca != cb) { return ca - cb; }
@@ -2945,7 +2946,7 @@ fn _idx_plan_or(fd, hdr, schema, ncols, nrows, refs): i64 {
 fn _idx_range(schema, ic, cell): i64 {
     var wn = load64(_spr() + PR_WHERE_N);
     var icn = schema + SCH_START + ic * SCH_ENTRY_SZ + SCH_CNAME;
-    var icnl = strlen(icn);
+    var icnl = _slot_len(icn, SCH_CNAME_MAX);
     # Full i64 range, not +/-2^62. The old sentinels silently excluded every
     # indexed key outside +/-4611686018427387904, so an indexed range query and
     # a plain scan of the same predicate disagreed. (audit 2026-08-18 S2-1)
@@ -3504,6 +3505,9 @@ fn _rs_new_table(q, rows): i64 {
         var ce = schema + SCH_START + i * SCH_ENTRY_SZ;
         store64(&types + i * 8, load64(ce + SCH_CTYPE));
         _pt_copy(&names + i * SCH_CNAME_MAX, ce + SCH_CNAME, SCH_CNAME_MAX);
+        # A name ends within its slot whatever the page holds: what
+        # patra_result_col_name hands out is read to its NUL (1.17.5).
+        store8(&names + i * SCH_CNAME_MAX + SCH_CNAME_MAX - 1, 0);
     }
     return _rs_new(ncols, &types, &names, load64(q + Q_RSZ), rows);
 }
@@ -4017,13 +4021,7 @@ fn patra_result_get_str_len(rs, row, col): i64 {
     if (load64(types + col * 8) != COL_STR) { return 0 - 1; }
     var data = load64(rs + RS_DATA);
     var rsz = load64(rs + RS_ROWSZ);
-    var ptr = data + row * rsz + _rs_field_off(rs, col);
-    var n = 0;
-    while (n < COL_STR_SZ) {
-        if (load8(ptr + n) == 0) { return n; }
-        n = n + 1;
-    }
-    return COL_STR_SZ;
+    return _slot_len(data + row * rsz + _rs_field_off(rs, col), COL_STR_SZ);
 }
 
 # Column name at index; 0 outside the result set

@@ -69,6 +69,16 @@ fn _str_has_nul(ptr, len): i64 {
     return 0;
 }
 
+# Length of the text in a slot of `cap` bytes, a STR's or a name's: up to its NUL,
+# and never past the slot (1.17.5). Every slot patra writes has one. A damaged or
+# crafted page need not, and strlen read on into the next column, the next row, or
+# past the page's buffer: `LIKE '%Z'` matched by the integer behind the string.
+fn _slot_len(p, cap): i64 {
+    var n = memchr(p, 0, cap);
+    if (n < 0) { return cap; }
+    return n;
+}
+
 # Read i64 value from row at offset
 fn row_read_int(row, off): i64 {
     return load64(row + off);

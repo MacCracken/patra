@@ -6415,6 +6415,44 @@ fn test_crafted_length_is_bounded_by_the_file() {
     cleanup();
 }
 
+# A STR slot, and a name's, end at their NUL — and at the slot's end when a
+# damaged or crafted page has none there.
+fn test_slot_without_a_nul() {
+    test_group("a STR or a name with no NUL ends where its slot does (1.17.5)");
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT, s STR, n INT)");
+    patra_exec(db, "INSERT INTO t VALUES (1, 'SSS', 90)");          # 90 is 'Z'
+    patra_exec(db, "INSERT INTO t VALUES (2, 'SSS', 65)");          # 65 is 'A'
+    var fd = _db_fd(db);
+    var root = _tbl_root_pg(db, "t");
+    var b = fl_alloc(PAGE_SIZE);
+    page_read(fd, root, b);
+    var rsz = COL_INT_SZ + COL_STR_SZ + COL_INT_SZ;
+    memset(b + DP_DATA + COL_INT_SZ, 83, COL_STR_SZ);
+    memset(b + DP_DATA + rsz + COL_INT_SZ, 83, COL_STR_SZ);
+    page_write(fd, root, b);
+    assert_eq(_idx_count(db, "SELECT id FROM t WHERE s LIKE '%SZ'"), 0, "LIKE does not read the integer behind it (1 row)");
+    assert_eq(_idx_count(db, "SELECT id FROM t WHERE s LIKE '%S'"), 2, "and the slot's own last byte is its last (0)");
+    assert_eq(_idx_count(db, "SELECT id FROM t WHERE s > 'SR'"), 2, "a comparison");
+    assert_eq(_wr_n(db, "SELECT id FROM t ORDER BY s, id LIMIT 1"), 1, "equal slots sort by what comes next (it was 2: 'A' before 'Z')");
+    var rs = patra_query(db, "SELECT s FROM t");
+    assert_eq(patra_result_get_str_len(rs, 0, 0), COL_STR_SZ, "the length is the slot's");
+    patra_result_free(rs);
+
+    # A column's name, 32 bytes with no NUL: the result set ends it.
+    var spg = _sch_page(db, "t", b);
+    memset(b + SCH_START + SCH_CNAME, 78, SCH_CNAME_MAX);
+    page_write(fd, spg, b);
+    rs = patra_query(db, "SELECT * FROM t");
+    assert_eq(strlen(patra_result_col_name(rs, 0)), SCH_CNAME_MAX - 1, "a name handed out ends within its slot (33, into the next)");
+    assert_eq(memeq(patra_result_col_name(rs, 1), "s", 2), 1, "and the next is itself");
+    patra_result_free(rs);
+    fl_free(b);
+    patra_close(db);
+    cleanup();
+}
+
 fn test_oversized_ref_read_refused() {
     test_group("a BYTES / TEXT ref longer than the file reads as PATRA_ERR_PAGE (1.16.5)");
     cleanup();
@@ -13918,6 +13956,7 @@ fn main() {
     test_waiting_writer_holds_nobody_up();
     test_pcache_sees_a_killed_writer();
     test_crafted_length_is_bounded_by_the_file();
+    test_slot_without_a_nul();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

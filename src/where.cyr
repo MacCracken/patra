@@ -4,7 +4,7 @@
 fn _wh_resolve_col(schema, ncols, name, nlen): i64 {
     for (var i = 0; i < ncols; i = i + 1) {
         var cname = schema + SCH_START + i * SCH_ENTRY_SZ + SCH_CNAME;
-        if (strlen(cname) == nlen) {
+        if (_slot_len(cname, SCH_CNAME_MAX) == nlen) {
             if (memeq(cname, name, nlen)) { return i; }
         }
     }
@@ -36,9 +36,9 @@ fn _streq_pl(ns, ptr, len): i64 {
     return 1;
 }
 
-# Lexicographic compare: null-terminated vs ptr+len. Returns <0, 0, >0.
+# Lexicographic compare: a STR slot vs ptr+len. Returns <0, 0, >0.
 fn _strcmp_pl(ns, ptr, len): i64 {
-    var slen = strlen(ns);
+    var slen = _slot_len(ns, COL_STR_SZ);
     var min = slen;
     if (len < min) { min = len; }
     for (var i = 0; i < min; i = i + 1) {
@@ -50,10 +50,10 @@ fn _strcmp_pl(ns, ptr, len): i64 {
 }
 
 # SQL LIKE: `%` matches zero or more chars, `_` matches exactly one.
-# Iterative backtracking on the last `%` seen. row_str is null-terminated;
-# pat is ptr+len (from a SQL string literal, not null-terminated).
+# Iterative backtracking on the last `%` seen. row_str is a STR slot; pat is
+# ptr+len (from a SQL string literal, not null-terminated).
 fn _like_match(row_str, pat_ptr, pat_len): i64 {
-    var slen = strlen(row_str);
+    var slen = _slot_len(row_str, COL_STR_SZ);
     var si = 0;
     var pi = 0;
     var star_s = 0 - 1;
