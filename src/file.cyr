@@ -639,14 +639,17 @@ fn _pt_sync_dir(path): i64 {
 
 # ── Word-at-a-time zero and copy (1.17.1) ───────────
 #
-# The stdlib's memset and memcpy are byte loops (its x86 string instructions
-# went when they broke aarch64's alignment, lib/string.cyr), about 27
+# The stdlib's memset and memcpy were byte loops when these were written (its x86
+# string instructions had gone when they broke aarch64's alignment), about 27
 # instructions a byte: one 4 KB memset cost 110,000 — more than the rest of an
-# INSERT. patra clears and copies pages, rows and result buffers, all multiples
-# of 8 bytes at 8-byte-aligned addresses, so it does it 32 bytes at a time here.
-# Any length and any alignment is correct: the tail goes byte by byte, and both
-# of patra's architectures take an unaligned word. The ranges must not overlap.
-# Short byte strings (names, literals) stay on the stdlib's.
+# INSERT. Since cyrius 6.7.19 they go a word at a time. These stay the shorter
+# way, 32 bytes a turn: 4 KB cleared in 6,967 instructions to memset's 10,824, and
+# copied in 9,915 to memcpy's 13,387 (x86_64, cyrius 6.8.0, counted at 1.17.5).
+# patra clears and copies pages, rows and result buffers, all multiples of 8
+# bytes at 8-byte-aligned addresses. Any length and any alignment is correct: the
+# tail goes byte by byte, and both of patra's architectures take an unaligned
+# word. The ranges must not overlap. Short byte strings (names, literals) stay on
+# the stdlib's.
 fn _pt_zero(p, n): i64 {
     var i = 0;
     var w = n - 31;

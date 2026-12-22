@@ -172,47 +172,24 @@ transaction, `test_no_mutex_flock_deadlock` kept 40 of 60 rows), was fixed in
 cyrius **6.7.13**: a re-taken lock stays held. Built by it, the row passes on
 cass (v1.16.4's run).
 
-**Four requests remain written up, not filed:**
+**Three requests remain written up, not filed** (checked against 6.8.0 at v1.17.5; the
+fourth, word-at-a-time `memset` / `memcpy`, shipped in cyrius 6.7.19 — patra keeps
+`_pt_zero` / `_pt_copy`, which clear 4 KB in 6,967 instructions to `memset`'s 10,824
+and copy it in 9,915 to `memcpy`'s 13,387):
 
 1. **`xfdatasync(fd)` in `lib/io.cyr`** — `sys_fdatasync` on Linux / macOS,
    `xfsync` on agnos (with the fd's kind asked on a -1, since 1.17.3), the `FlushFileBuffers` route on Windows. patra carries
    that dispatch as `_pt_fdatasync` in `src/file.cyr` and would delete it;
    libro and sigil sync too.
-2. **`ENOTSUP` (and `ESPIPE`) in the errno tables** (written up at v1.16.2).
-   `jsonl_append` treats a sync that fails only because the fd has nothing to
-   sync as success. On Linux that is EINVAL, which the stdlib defines; on macOS
-   XNU answers a pipe or socket with ENOTSUP (45), which `lib/syscalls_macos.cyr`
-   lacks, so there a JSONL append to a pipe returns `PATRA_ERR_IO`. patra may
-   not copy the value in (CLAUDE.md). ESPIPE would let `_wal_hdr_verify` name
-   the FIFO case instead of inferring it from any failed seek. Windows: a
-   console handle's `FlushFileBuffers` fails too, and has no errno to test.
-
-3. **Word-at-a-time `memset` / `memcpy` in `lib/string.cyr`.** Both are byte
-   loops, about 27 instructions a byte (the x86 `rep` forms went because they
-   misaligned aarch64). patra's own 8-byte loops (`_pt_zero` / `_pt_copy`,
-   `src/file.cyr`, plain Cyrius, both architectures) made an INSERT 4.6× and a
-   1,000-row SELECT 14× cheaper at v1.17.1; every consumer of the stdlib has the
-   same to gain, and patra would delete its pair.
-4. **`STAT_DEV` / `STAT_INO` in the `Stat` enums** — to tell whether two
-   descriptors are one file (the page-cache item above).
-
-### Release tooling — one decision left
-
-- **Build `scripts/release-doc-sync.sh`, or delete the promise.** CLAUDE.md
-  (its *Current State* note and *CI / Release → State sync*) has asserted a release post-hook that bumps `state.md` since that
-  file was created. **There is no `scripts/` directory at all** — its only
-  occupant, `version-bump.sh`, was removed after v1.13.8 (it carried a `sed` that
-  had been dead since `cyrius.cyml`'s `version` field became `${file:VERSION}`),
-  and neither workflow references such a hook. v1.13.7's CI gates now cover the *numbers* (test count,
-  version anchors across five files, `dist/` sync + sidecar leaves), so what
-  remains hand-maintained is **prose**: this file's Current block, `state.md`'s
-  narrative, `doc-health.md`'s header. Either automate those or strike the claim
-  — **a documented mechanism that does not exist is worse than none**, because
-  each miss gets attributed to human error rather than to a missing gate.
-  **Evidence since:** 1.14.2 and 1.14.3 shipped without touching `state.md`,
-  this file or `doc-health.md` at all; the 1.15.0 cut found all three still
-  describing 1.14.1 on cyrius 6.6.0; and 1.15.1 / 1.15.2 left this file and
-  `doc-health.md` at 1.15.0. *Effort: medium.*
+2. **`ESPIPE` in the errno tables** (written up at v1.16.2 with `ENOTSUP`). It would
+   let `_wal_hdr_verify` name the FIFO case instead of inferring it from any failed
+   seek. `ENOTSUP` is no longer wanted: `jsonl_append` needed it for the flush of a
+   pipe, which an Intel Mac refuses with 45 (an arm64 one, like Linux, with
+   `EINVAL`), and since v1.17.5 patra asks whether the fd has a position instead —
+   which answers for a Windows console, too, whose flush fails with no errno to go by.
+3. **`STAT_DEV` / `STAT_INO` in the `Stat` enums** — to tell whether two
+   descriptors are one file (the page-cache item above). Only the agnos peer has
+   `STAT_INO`.
 
 ## Deferred — genuinely open, no consumer yet
 
