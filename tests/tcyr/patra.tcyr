@@ -12438,6 +12438,13 @@ fn _fl_once(db): i64 {
     return _fl_disk_count(db);
 }
 
+# A thread that stores a value on a freed page, and ends.
+fn _fl_taker(db): i64 {
+    patra_exec(db, "INSERT INTO t VALUES (30, 'on a freed page')");
+    patra_thread_release();
+    return 0;
+}
+
 # A statement killed after it took a page off the free list and wrote it leaves a
 # header whose list starts with a page in use. Freeing another page linked to
 # it, and freeing that one in turn closed a cycle.
@@ -12470,6 +12477,117 @@ fn test_freed_page_follows_a_free_one() {
     patra_exec(db, "DELETE FROM t");
     assert(_rd_off() < 100, "a DELETE that frees 39 pages checks the list once (81 reads; 119 for each)");
     patra_close(db);
+
+    # A list that is a cycle already, as an earlier release could leave it.
+    for (var sc = 0; sc < 4; sc = sc + 1) {
+        cleanup();
+        db = patra_open(_tpath);
+        patra_exec(db, "CREATE TABLE t (id INT, v INT)");
+        var rows = 63;
+        for (var i = 0; i < rows; i = i + 1) {
+            _mk(&q, "INSERT INTO t VALUES (", i, ", 1)");
+            patra_exec(db, &q);
+        }
+        patra_exec(db, "CREATE TABLE gone (id INT)");
+        patra_exec(db, "DROP TABLE gone");
+        assert_eq(_fl_once(db), 3, "premise: three free pages");
+        var fh = _db_hdr(db);
+        patra_hdr_read(_db_fd(db), fh);
+        var p1 = load64(fh + HDR_FREEHEAD);
+        var hb = fl_alloc(PAGE_SIZE);
+        page_read(_db_fd(db), p1, hb);
+        var p2 = load64(hb + FP_NEXT);
+        # p1 -> p2 -> p1; or p1 -> p1.
+        if (sc == 1) { p2 = p1; }
+        _poke(db, p2, FP_NEXT, p1);
+        fl_free(hb);
+        assert_eq(_fl_once(db), 0 - 1, "premise: the list is a cycle");
+        if (sc < 2) { assert_eq(patra_exec(db, "ALTER TABLE t ADD COLUMN z INT"), PATRA_OK, "an ALTER over it"); }
+        if (sc == 2) {
+            assert_eq(patra_exec(db, "CREATE TABLE n (id INT, v INT)"), PATRA_OK, "a CREATE TABLE, which takes three pages");
+            assert_eq(patra_exec(db, "INSERT INTO n VALUES (5, 6)"), PATRA_OK, "and an INSERT into it");
+            assert_eq(_wr_n(db, "SELECT v FROM n WHERE id = 5"), 6, "is a table (its schema was its index)");
+        }
+        if (sc == 3) {
+            patra_begin(db);
+            for (var i = rows; i < 400; i = i + 1) {
+                _mk(&q, "INSERT INTO t VALUES (", i, ", 1)");
+                patra_exec(db, &q);
+            }
+            rows = 400;
+            assert_eq(patra_commit(db), PATRA_OK, "INSERTs that split the index, in a transaction");
+        }
+        assert_eq(_idx_count(db, "SELECT id FROM t"), rows, "every row is there");
+        assert_eq(_idx_vs_rows(db, "t"), 1, "and in its index");
+        assert(_fl_once(db) >= 0, "and the list is one again");
+        patra_close(db);
+    }
+
+    # The guard's own memory: refused, the statement fails or does without the
+    # list, and never goes on unguarded; given back with the thread's.
+    cleanup();
+    db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT, b TEXT)");
+    for (var i = 0; i < 20; i = i + 1) {
+        _mk(&q, "INSERT INTO t VALUES (", i, ", 'some text')");
+        patra_exec(db, &q);
+    }
+    patra_exec(db, "DELETE FROM t WHERE id < 3");
+    var idle = 0;
+    var took = 0;
+    var bump = 0;
+    fl_poison_reset();
+    fl_poison_enable();
+    _tr_round(1, &_tr_idle, db, &idle, &bump);
+    _tr_round(1, &_fl_taker, db, &took, &bump);
+    fl_poison_disable();
+    assert_eq(took, idle, "a thread that took a free page gives it back with the rest");
+    # A statement refused with pages taken and unwritten leaves them on the list.
+    patra_exec(db, "CREATE TABLE n (id INT)");
+    patra_exec(db, "DROP TABLE n");
+    var hd = _db_hdr(db);
+    patra_hdr_read(_db_fd(db), hd);
+    var pages = load64(hd + HDR_PGCOUNT);
+    var refused = 0;
+    var bad = 0;
+    for (var k = 0; k < 12; k = k + 1) {
+        _pt_alloc_fail_pages = 1;
+        _alloc_fail_once(k);
+        if (patra_exec(db, "CREATE TABLE n (id INT)") != PATRA_OK) { refused = refused + 1; }
+        _alloc_ok();
+        _pt_alloc_fail_pages = 0;
+        patra_exec(db, "CREATE TABLE n (id INT)");
+        if (patra_exec(db, "DROP TABLE n") != PATRA_OK) { bad = bad + 1; }
+        patra_hdr_read(_db_fd(db), hd);
+        if (load64(hd + HDR_PGCOUNT) != pages) { bad = bad + 1; }
+    }
+    assert(refused > 3, "premise: a CREATE TABLE is refused at several allocations");
+    assert_eq(bad, 0, "and the next one uses the free pages, not new ones");
+    var cyc = _db_hdr(db);
+    patra_hdr_read(_db_fd(db), cyc);
+    var c1 = load64(cyc + HDR_FREEHEAD);
+    var cb = fl_alloc(PAGE_SIZE);
+    page_read(_db_fd(db), c1, cb);
+    _poke(db, load64(cb + FP_NEXT), FP_NEXT, c1);
+    fl_free(cb);
+    patra_close(db);
+    var tpl = fl_alloc(262144);
+    var len = file_read_all(_tpath, tpl, 262144);
+    bad = 0;
+    for (var k = 0; k < 40; k = k + 1) {
+        cleanup();
+        file_write_all(_tpath, tpl, len);
+        db = patra_open(_tpath);
+        patra_thread_release();
+        _alloc_fail_once(k);
+        patra_exec(db, "ALTER TABLE t ADD COLUMN z INT");
+        _alloc_ok();
+        if (_idx_count(db, "SELECT id FROM t") != 18) { bad = bad + 1; }
+        if (_idx_vs_rows(db, "t") != 1) { bad = bad + 1; }
+        patra_close(db);
+    }
+    assert_eq(bad, 0, "an ALTER over a cycle, refused at each allocation: no row is lost");
+    fl_free(tpl);
 
     # A page that is the first of the list already stays where it is.
     cleanup();

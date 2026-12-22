@@ -33,13 +33,15 @@ the authoritative map:
 | 8 | `src/file.cyr` (`TLS_WFAIL`) | the running statement's first failed page write (**v1.17.0**) |
 | 9 | `src/file.cyr` (`TLS_FREED`) | the page the running statement freed last (**v1.17.5**) |
 | 10 | `src/file.cyr` (`TLS_GENOUT`) | the generation the running statement has yet to write (**v1.17.5**) |
+| 11 | `src/file.cyr` (`TLS_HELD`) | block ptr: the free-list pages it has taken and not written (**v1.17.5**) |
 
 Accessors: `_stoks()` / `_spr()` / `_sntoks()` read the first three,
 `_set_sntoks()` writes the third; `_lexerr()` / `_set_lexerr()` the fourth
 (lexer error 2 means the parse scratch could not be allocated, v1.16.2). The
 slab uses the next two directly. `_bt_err_get` / `_bt_err_set`,
 `_tbl_rows_affected_get` / `_set`, `_pt_wfail_get` / `_set`,
-`_pt_freed_get` / `_set` and `_pt_genout_set` / `_pt_gen_out` the rest, one each.
+`_pt_freed_get` / `_set`, `_pt_genout_set` / `_pt_gen_out` and the `_held_*`
+functions the rest, one each.
 (A slot for the row `tbl_insert` stored last went at v1.17.1: the function that
 stores the row now indexes it.)
 
@@ -93,8 +95,8 @@ The stdlib runs nothing when a thread exits, so when its TLS block goes the
 buffers its slots named stay allocated with nothing pointing at them: about
 37 KB for each thread that ran one statement (agnostic 0.4.6). A thread that
 ends calls `patra_thread_release()` (`src/lib.cyr`) last. It frees the slab's
-buffers, the slab's array, the token array and the parse buffer, and zeroes the
-five slots, which puts the thread back where a fresh one starts: "not yet". Two
+buffers, the slab's array, the token array, the parse buffer and the block of held
+pages (v1.17.5), and zeroes the six slots, which puts the thread back where a fresh one starts: "not yet". Two
 things follow for anything added here.
 
 - **A new slot that names memory is freed there too**, and by `_pt_free`, so it

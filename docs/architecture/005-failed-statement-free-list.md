@@ -176,6 +176,14 @@ in use in front of it. Within a statement the pages it freed itself need no
 reading: the last one is kept per thread (`TLS_FREED`, cleared by `_stmt_tx_mark`),
 so a statement that frees a thousand pages reads one more than it did.
 
+That keeps a list from becoming a cycle. **A file can hold one already**, from a
+patra before 1.17.5 or from a power loss, and nothing on such a list looks wrong:
+every page of it is free. What goes wrong is handing one out twice before it is
+written, so `page_alloc` keeps the numbers of the pages a statement has taken off the
+list and not written (`_held_take`; `page_write` drops them, `_stmt_tx_mark` starts
+afresh) and gives the list up when one comes round. A page taken twice with a write
+between is caught by its type, as before.
+
 A failed **read** is reported like a failed write (note 006):
 `test_statements_report_failed_reads`, the third sweep. The fourth,
 `test_killed_autocommit_statements`, ends the process before each page write.

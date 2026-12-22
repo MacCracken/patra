@@ -119,8 +119,71 @@ fn page_write(fd, num, buf): i64 {
     }
     if (wl != PATRA_OK) {
         if (_pt_wfail_get() == 0) { _pt_wfail_set(wl); }
-    }
+    } else { _held_drop(num); }
     return wl;
+}
+
+# ── Pages taken and not written yet (1.17.5) ────────────
+#
+# A free list on disk can be a cycle: made by an earlier release after a kill
+# (page_free_buf), or by a power loss. Every page on it says it is free, and goes
+# on saying so until it is written, so one that comes round before that was handed
+# out again, to the same statement. ALTER, CREATE TABLE and a B-tree split take
+# several pages before they write them. So the numbers of those are kept, per
+# thread, and one that comes round ends the list. At most 23 are held at a time:
+# a split's 20 and a rebuild's three.
+enum HeldOff { HELD_N = 0; HELD_PG = 8; HELD_SZ = 264; }
+enum HeldMax { HELD_MAX = 32; }
+
+# Keep page `num`: 1, or 0 when it is held already, or -1 when there is no memory
+# to keep it in.
+fn _held_take(num): i64 {
+    if (TLS_HELD < 0) { _patra_tls_ensure(); }
+    var h = thread_local_get(TLS_HELD);
+    if (h == 0) {
+        h = _pt_alloc(HELD_SZ);
+        if (h == 0) { return 0 - 1; }
+        store64(h + HELD_N, 0);
+        thread_local_set(TLS_HELD, h);
+    }
+    var n = load64(h + HELD_N);
+    for (var i = 0; i < n; i = i + 1) { if (load64(h + HELD_PG + i * 8) == num) { return 0; } }
+    if (n < HELD_MAX) {
+        store64(h + HELD_PG + n * 8, num);
+        store64(h + HELD_N, n + 1);
+    }
+    return 1;
+}
+
+# Page `num` has been written: it does not say it is free any more, or it is.
+fn _held_drop(num): i64 {
+    if (TLS_HELD < 0) { return 0; }
+    var h = thread_local_get(TLS_HELD);
+    if (h == 0) { return 0; }
+    var n = load64(h + HELD_N);
+    for (var i = 0; i < n; i = i + 1) {
+        if (load64(h + HELD_PG + i * 8) == num) {
+            store64(h + HELD_PG + i * 8, load64(h + HELD_PG + (n - 1) * 8));
+            store64(h + HELD_N, n - 1);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+# A statement starts: it holds none.
+fn _held_none(): i64 {
+    if (TLS_HELD < 0) { _patra_tls_ensure(); }
+    var h = thread_local_get(TLS_HELD);
+    if (h != 0) { store64(h + HELD_N, 0); }
+    return 0;
+}
+
+# Give the block back (patra_thread_release).
+fn _held_release(): i64 {
+    _pt_free(thread_local_get(TLS_HELD));
+    thread_local_set(TLS_HELD, 0);
+    return 0;
 }
 
 # Allocate a new page (from free list or extend file)
@@ -150,6 +213,12 @@ fn page_alloc(fd, hdr): i64 {
         # live page out again and took FP_NEXT from its contents.
         if (rr == PATRA_OK) {
             if (load64(buf + FP_TYPE) != PAGE_FREE) { rr = PATRA_ERR_PAGE; }
+        }
+        # 1.17.5: nor one this statement has already, on a list that is a cycle.
+        if (rr == PATRA_OK) {
+            var ht = _held_take(fh);
+            if (ht < 0) { pg_free(buf); return 0; }
+            if (ht == 0) { rr = PATRA_ERR_PAGE; }
         }
         if (rr == PATRA_OK) {
             var next = load64(buf + FP_NEXT);

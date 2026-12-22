@@ -252,6 +252,7 @@ fn patra_thread_release(): i64 {
     if (_patra_tls_ready == 0) { return PATRA_OK; }
     _pg_slab_release();
     _sql_release();
+    _held_release();
     return PATRA_OK;
 }
 
@@ -2331,6 +2332,7 @@ fn _stmt_tx_mark(db): i64 {
     if (db == 0) { return 0 - 1; }
     _pt_wfail_set(0);
     _pt_freed_set(0);
+    _held_none();
     if (load64(db + DB_TX) == 0) { return 0 - 1; }
     return wal_writes(_db_fd(db));
 }
