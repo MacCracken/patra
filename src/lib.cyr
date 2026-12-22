@@ -810,7 +810,7 @@ fn _autoinc_next(fd, hdr, entry, schema, ncols, rsz, col, out): i64 {
     for (var k = 0; k < nslots; k = k + 1) {
         if (known == 0) {
             if (_ix_col(schema, ncols, k) == col) {
-                var ctx[136];                # OwOff (OW_SZ)
+                var ctx[232];                # OwOff (OW_SZ)
                 var n = _ow_run(fd, hdr, &ctx, load64(_ix_root_at(schema, k)), schema, ncols, rsz,
                   load64(entry + TBL_SCHEMA), coff, 0, 1, 1, 64);
                 if (n > 0) { known = 1; mx = load64(&ctx + OW_LASTK); }
@@ -3007,7 +3007,43 @@ enum OwOff {
     OW_BUDGET = 96; OW_DESC = 104; OW_COFF = 112;
     OW_PR = 120;        # the parse result whose WHERE a row must meet, 0 = none
     OW_OWNER = 128;     # the table's schema page
-    OW_SZ = 136;
+    OW_TKEY = 136;      # the entries of one key met so far (1.17.5): the key,
+    OW_TN = 144;        # their number, their refs, the room for them, and the
+    OW_TREFS = 152;     # first room, TIE_ROOM words here
+    OW_TCAP = 160;
+    OW_TROOM = 168;
+    OW_SZ = 232;
+}
+enum OwTie { TIE_ROOM = 8; }
+
+# The walk is done with a key: do two of its entries name one row? Then a row of
+# that key may have none, and the walk gives up for the scan (_refs_dup, which
+# the lookups ask the same). 1.17.5: it was not asked, and such a row came back
+# twice, or one the WHERE turned down hid another it did not.
+fn _ow_ties_end(ctx): i64 {
+    if (_refs_dup(load64(ctx + OW_TREFS), load64(ctx + OW_TN)) != 0) { store64(ctx + OW_FAIL, 1); }
+    store64(ctx + OW_TN, 0);
+    return 0;
+}
+
+# One more entry, of `key`, whether or not the WHERE takes its row.
+fn _ow_tie(ctx, key, ref): i64 {
+    if (key != load64(ctx + OW_TKEY)) { _ow_ties_end(ctx); }
+    var n = load64(ctx + OW_TN);
+    var refs = load64(ctx + OW_TREFS);
+    if (n >= load64(ctx + OW_TCAP)) {
+        var more = _pt_alloc(n * 16);
+        if (more == 0) { store64(ctx + OW_FAIL, 1); return 0; }
+        _pt_copy(more, refs, n * 8);
+        if (refs != ctx + OW_TROOM) { _pt_free(refs); }
+        refs = more;
+        store64(ctx + OW_TREFS, refs);
+        store64(ctx + OW_TCAP, n * 2);
+    }
+    store64(refs + n * 8, ref);
+    store64(ctx + OW_TN, n + 1);
+    store64(ctx + OW_TKEY, key);
+    return 0;
 }
 
 fn _ow_spend(ctx): i64 {
@@ -3051,6 +3087,8 @@ fn _ow_entry(fd, hdr, ctx, key, ref): i64 {
         store64(ctx + OW_FAIL, 1);
         return 0;
     }
+    _ow_tie(ctx, key, ref);
+    if (load64(ctx + OW_FAIL) != 0) { return 0; }
     var pr = load64(ctx + OW_PR);
     if (pr != 0) { if (where_eval(rp, load64(ctx + OW_SCHEMA), load64(ctx + OW_NCOLS), pr) == 0) { return 0; } }
     var cap = load64(ctx + OW_CAP);
@@ -3137,7 +3175,11 @@ fn _ow_run(fd, hdr, ctx, root, schema, ncols, rsz, owner, coff, pr, lim, desc, b
     store64(ctx + OW_PR, pr);
     store64(ctx + OW_OWNER, owner);
     store64(ctx + OW_DESC, desc);
+    store64(ctx + OW_TREFS, ctx + OW_TROOM);
+    store64(ctx + OW_TCAP, TIE_ROOM);
     _ow_walk(fd, hdr, root, ctx, 0, 0);
+    if (load64(ctx + OW_FAIL) == 0) { _ow_ties_end(ctx); }
+    if (load64(ctx + OW_TREFS) != ctx + OW_TROOM) { _pt_free(load64(ctx + OW_TREFS)); }
     pg_free(rbuf);
     if (load64(ctx + OW_FAIL) != 0) {
         _pt_free(load64(ctx + OW_REFS));
@@ -3174,7 +3216,7 @@ fn _ord_plan(fd, hdr, owner, schema, ncols, nrows, rsz, out): i64 {
     if (per < 1) { per = 1; }
     var budget = (nrows / per + 1) / 2 + 32;
 
-    var ctx[136];                    # OwOff (OW_SZ)
+    var ctx[232];                    # OwOff (OW_SZ)
     var n = _ow_run(fd, hdr, &ctx, root, schema, ncols, rsz, owner,
       row_field_offset(schema, ncols, oc), _spr(), lim, load64(ob + OB_DIR), budget);
     if (n >= 0) { store64(out, load64(&ctx + OW_REFS)); }

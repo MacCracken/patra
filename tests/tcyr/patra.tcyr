@@ -7369,13 +7369,17 @@ fn test_waiting_writer_holds_nobody_up() {
     while (_lw_other == 0 && ms < 5000) { sleep_ms(5); ms = ms + 5; }
     assert_eq(_lw_waited, 0, "premise: a second handle's INSERT waits for A");
     assert_eq(_lw_other, 2, "an INSERT and a prepared one on B go through (they waited for A, for ever)");
-    thread_join(tw);
-    # The waiter takes the mutex again before it goes on.
-    _patra_lock();
+    # The waiter takes the mutex again before it goes on. (Not asked of one that
+    # never let it go: this would hang.)
+    var mine = _lw_other;
+    if (mine != 0) { _patra_lock(); }
     assert_eq(patra_commit(a), PATRA_OK, "A commits");
-    sleep_ms(50);
-    assert_eq(_lw_waited, 0, "the waiter runs under the mutex");
-    _patra_unlock();
+    if (mine != 0) {
+        sleep_ms(50);
+        assert_eq(_lw_waited, 0, "the waiter runs under the mutex");
+        _patra_unlock();
+    }
+    thread_join(tw);
     thread_join(th);
     assert_eq(_lw_waited, 1, "and goes on once it has it");
     assert_eq(_wr_n(a, "SELECT COUNT(*) FROM t"), 2, "both of A's rows are there");
@@ -12059,6 +12063,91 @@ fn test_index_never_holds_too_few() {
     return 0;
 }
 
+# Different values in column `c` of a query's answer.
+fn _kl_distinct(db, sql, c): i64 {
+    var rs = patra_query(db, sql);
+    if (rs == 0) { return 0 - 1; }
+    var n = 0;
+    for (var i = 0; i < patra_result_count(rs); i = i + 1) {
+        var seen = 0;
+        for (var j = 0; j < i; j = j + 1) {
+            if (patra_result_get_int(rs, j, c) == patra_result_get_int(rs, i, c)) { seen = 1; }
+        }
+        if (seen == 0) { n = n + 1; }
+    }
+    patra_result_free(rs);
+    return n;
+}
+
+# ORDER BY <indexed column> LIMIT n walks the index and stops. It read each entry
+# as a row of its own, equal ones too.
+fn test_ordered_walk_meets_equal_entries() {
+    test_group("the ordered walk scans when two entries lead to one row (1.17.5)");
+    #ifdef CYRIUS_TARGET_LINUX
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (k INT, v INT)");
+    var q[64];
+    for (var i = 0; i < 200; i = i + 1) {
+        _mk(&q, "INSERT INTO t VALUES (5, ", i, ")");
+        patra_exec(db, &q);
+    }
+    assert_eq(_kl("DELETE FROM t WHERE v < 100", 1), 1, "premise: killed after its data page");
+    for (var i = 200; i < 300; i = i + 1) {
+        _mk(&q, "INSERT INTO t VALUES (5, ", i, ")");
+        patra_exec(db, &q);
+    }
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM t"), 200, "premise: 200 rows");
+    assert_eq(_idx_count(db, "SELECT v FROM t ORDER BY k LIMIT 1000"), 200, "an ORDER BY ... LIMIT over all of them gives 200");
+    assert_eq(_kl_distinct(db, "SELECT v FROM t ORDER BY k LIMIT 1000", 0), 200, "each once (300, 100 of them twice)");
+    assert_eq(_kl_distinct(db, "SELECT v FROM t ORDER BY k DESC, v LIMIT 150", 0), 150, "and so with a LIMIT that stops it");
+    patra_exec(db, "INSERT INTO t VALUES (6, 1000)");
+    assert_eq(_idx_count(db, "SELECT v FROM t ORDER BY k LIMIT 1000"), 201, "and with a key after it");
+    patra_close(db);
+
+    # Two entries of a row the WHERE turns down: the one it takes has none.
+    cleanup();
+    db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (k INT, v INT, z INT)");
+    patra_exec(db, "INSERT INTO t VALUES (5, 1, 1)");
+    patra_exec(db, "INSERT INTO t VALUES (1, 1, 5)");
+    patra_exec(db, "INSERT INTO t VALUES (5, 1, 9)");
+    assert_eq(_kl("DELETE FROM t WHERE z = 5", 1), 1, "premise: killed after its data page");
+    patra_exec(db, "INSERT INTO t VALUES (5, 0, 0)");
+    assert_eq(_wr_n(db, "SELECT z FROM t WHERE v = 1 ORDER BY k DESC, z DESC LIMIT 1"), 9, "the first row is found (it was the second)");
+    patra_close(db);
+
+    # Keys with a few entries each, and one with many, in order: the walk goes on.
+    cleanup();
+    db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (k INT, v INT)");
+    for (var i = 0; i < 400; i = i + 1) {
+        var w = _mk(&q, "INSERT INTO t VALUES (", i / 9, ", ");
+        w = w + _mk(&q + w, "", i, ")");
+        patra_exec(db, &q);
+    }
+    for (var i = 400; i < 1500; i = i + 1) {
+        _mk(&q, "INSERT INTO t VALUES (90, ", i, ")");
+        patra_exec(db, &q);
+    }
+    _rd_on(db);
+    assert_eq(_kl_distinct(db, "SELECT v FROM t ORDER BY k LIMIT 100", 0), 100, "ties of nine");
+    assert(_rd_off() < 10, "without a scan (1,500 rows, 10 pages)");
+    # The freelist's poison mode counts live blocks.
+    fl_poison_reset();
+    fl_poison_enable();
+    var blocks = fl_live_count();
+    _idx_count(db, "SELECT v FROM t ORDER BY k LIMIT 100");
+    _idx_count(db, "SELECT v FROM t ORDER BY k DESC LIMIT 7");
+    assert_eq(fl_live_count() - blocks, 0, "and it keeps no memory");
+    fl_poison_disable();
+    assert_eq(_kl_distinct(db, "SELECT v FROM t ORDER BY k DESC LIMIT 7", 0), 7, "a tie of 1,100");
+    patra_close(db);
+    cleanup();
+    #endif
+    return 0;
+}
+
 # The page number in the first live entry under `key` of table `name`'s primary.
 fn _kl_entry_page(db, name, key): i64 {
     var sb = fl_alloc(PAGE_SIZE);
@@ -13675,6 +13764,7 @@ fn main() {
     # 1.17.5
     test_index_never_holds_too_few();
     test_dml_checks_the_rows_it_plans_on();
+    test_ordered_walk_meets_equal_entries();
     test_freed_page_follows_a_free_one();
     test_waiting_writer_holds_nobody_up();
     test_pcache_generation_per_database();

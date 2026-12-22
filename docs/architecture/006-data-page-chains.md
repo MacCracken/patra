@@ -68,8 +68,8 @@ as the table has rows with it**:
 | DELETE | the page without the rows | their entries out, the moved rows' over | an emptied page out of the chain, then free |
 
 Every statement that goes by an index scans the table instead when the index
-cannot be right (`_query_ref_row`, `_plan_stale`, `_refs_dup`, `_dml_plan` in
-lib.cyr). Three signs are enough: an entry that names no row of this table, one
+cannot be right (`_query_ref_row`, `_plan_stale`, `_refs_dup`, `_dml_plan`,
+`_ow_entry` in lib.cyr). Three signs are enough: an entry that names no row of this table, one
 whose row is outside the range asked for, and two entries that name one row. A
 range holds at least as many entries as the table has rows in it; if they are all
 different and each leads to a row in the range, they are also no more than those
@@ -86,6 +86,9 @@ have to be there:
 - A removal takes out one entry of the equal ones, and a statement that failed
   takes back only the entries it made — none in the index that refused it.
 - Two equal entries make every lookup of that key scan, which is slow and right.
+  The ordered walk (`ORDER BY` an indexed column with a `LIMIT`) stops part-way,
+  so it asks key by key, of all of a key's entries, those whose rows the `WHERE`
+  turns down too (`_ow_tie`). Until 1.17.5 it did not ask.
 
 An `UPDATE` or `DELETE` checks the rows too, before it writes (1.17.5). It went by
 the page alone, on the argument that a row which has moved is still on the page
