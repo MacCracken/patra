@@ -1170,7 +1170,7 @@ fn _dml_plan(fd, hdr, entry, schema, ncols, rsz, out): i64 {
         # In order, each page is read once. The page numbers take the refs' place
         # in the buffer, behind the ref being looked at.
         _ref_sort(refs, n);
-        var last = 0;
+        var last = 0 - 1;                    # no page read yet; an entry can name page 0
         var i = 0;
         while (i < n) {
             var ref = load64(refs + i * 8);

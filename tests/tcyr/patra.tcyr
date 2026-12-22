@@ -12429,6 +12429,36 @@ fn test_dml_checks_the_rows_it_plans_on() {
     }
     cleanup();
     #endif
+
+    # An entry that names page 0, off a damaged or crafted index: no page was read
+    # for it, and it was tested on whatever a recycled buffer held.
+    var missed = 0;
+    var ins[96];
+    for (var slot = 0; slot < 10; slot = slot + 1) {
+        cleanup();
+        var zd = patra_open(_tpath);
+        patra_set_sync_mode(zd, PATRA_SYNC_BATCH);
+        patra_exec(zd, "CREATE TABLE z (k INT, v INT, s STR)");
+        for (var i = 0; i < 60; i = i + 1) {
+            var zw = _mk(&ins, "INSERT INTO z VALUES (", i % 20, ", ");
+            zw = zw + fmt_int_buf(i, &ins + zw);
+            memcpy(&ins + zw, ", 'x')", 7);
+            patra_exec(zd, &ins);
+        }
+        var zb = fl_alloc(PAGE_SIZE);
+        _sch_page(zd, "z", zb);
+        var zroot = load64(zb + SCH_IDX_ROOT);
+        fl_free(zb);
+        var zref[64];
+        var zn = _bt_range(_db_fd(zd), _db_hdr(zd), zroot, 19, 19, &zref, 8);
+        btree_update_ref(_db_fd(zd), _db_hdr(zd), zroot, 19, load64(&zref + (zn - 1) * 8), slot);
+        if (_idx_count(zd, "SELECT v FROM z WHERE k = 19") != 3) { missed = missed + 1; }
+        patra_exec(zd, "DELETE FROM z WHERE k = 19");
+        if (patra_rows_affected(zd) != 3) { missed = missed + 1; }
+        patra_close(zd);
+    }
+    assert_eq(missed, 0, "a DELETE by an entry that names page 0 finds every row");
+    cleanup();
     return 0;
 }
 
