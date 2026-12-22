@@ -73,10 +73,18 @@ fn _str_has_nul(ptr, len): i64 {
 # and never past the slot (1.17.5). Every slot patra writes has one. A damaged or
 # crafted page need not, and strlen read on into the next column, the next row, or
 # past the page's buffer: `LIKE '%Z'` matched by the integer behind the string.
+# `cap` is a multiple of 8: a word at a time to the one with the NUL in it.
 fn _slot_len(p, cap): i64 {
-    var n = memchr(p, 0, cap);
-    if (n < 0) { return cap; }
-    return n;
+    var i = 0;
+    while (i < cap) {
+        var w = load64(p + i);
+        if (((w - 0x0101010101010101) & ~w & 0x8080808080808080) != 0) {
+            while (load8(p + i) != 0) { i = i + 1; }
+            return i;
+        }
+        i = i + 8;
+    }
+    return cap;
 }
 
 # Read i64 value from row at offset

@@ -3038,7 +3038,9 @@ enum OwTie { TIE_ROOM = 8; }
 # the lookups ask the same). 1.17.5: it was not asked, and such a row came back
 # twice, or one the WHERE turned down hid another it did not.
 fn _ow_ties_end(ctx): i64 {
-    if (_refs_dup(load64(ctx + OW_TREFS), load64(ctx + OW_TN)) != 0) { store64(ctx + OW_FAIL, 1); }
+    if (load64(ctx + OW_TN) > 1) {
+        if (_refs_dup(load64(ctx + OW_TREFS), load64(ctx + OW_TN)) != 0) { store64(ctx + OW_FAIL, 1); }
+    }
     store64(ctx + OW_TN, 0);
     return 0;
 }
