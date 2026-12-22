@@ -56,6 +56,8 @@ For a `.patra` file made by someone else (`SECURITY.md`, *Threat model*); an ord
   the same file's header. It is held to the pages the file has, and reads as length -1, `PATRA_ERR_PAGE`, past them.
 - **A chain that comes back on itself read as `PATRA_OK`**, one page repeated, when its pages filled the length exactly.
   It is `PATRA_ERR_PAGE`.
+- **An index entry that names page 0 made `UPDATE` and `DELETE` miss its row** and answer `PATRA_OK`: no page was read for
+  it, and it was tested on what a recycled buffer held. The statement reads the table.
 - **A `STR` slot with no NUL was read on into the next column, the next row or past the page buffer** by `LIKE`, `<`, `>`
   and `ORDER BY`, and a column's name with none ran on into the next in `patra_result_col_name`. Both end at their slot.
 
@@ -63,26 +65,26 @@ For a `.patra` file made by someone else (`SECURITY.md`, *Threat model*); an ord
 
 - **Cost.** An autocommit statement that changes a page makes two more system calls, an `lseek` and an 8-byte `write` (an
   `INSERT` 19, was 17); a `SELECT`, a statement that changes nothing and a transaction make none. A statement that frees
-  pages reads one page more. Instructions on a 400-row table, 1.17.4 and this, counted under qemu-user: `INSERT` in
-  autocommit 26,480 and 26,738, point `SELECT` 20,570 and 20,524, `UPDATE` by its key 41,934 and 42,411, `DELETE` by its
-  key 89,231 and 91,919, an ordered `LIMIT 51` 170,672 and 175,891, a `LIKE` over every row 383,262 and 375,011. The
-  benchmarks were not timed: the machine was shared.
-- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,528 lines, 495,377 B (was 11,215 and 480,431), with the same 14
-  sidecar leaves. Demo 186,664 B DCE-on (was 182,544), 319,472 B DCE-off (was 315,352).
+  pages reads one page more. Instructions a statement on a 400-row table, 1.17.4 and this, counted under qemu-user:
+  `INSERT` in autocommit 25,150 and 25,524, point `SELECT` 20,552 and 20,506, `UPDATE` by its key 41,761 and 42,316,
+  `DELETE` by its key 84,688 and 87,297, an ordered `LIMIT 51` 170,625 and 175,844, a `LIKE` over every row 383,217 and
+  374,966. The benchmarks were not timed: the machine was shared.
+- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,542 lines, 496,188 B (was 11,215 and 480,431), with the same 14
+  sidecar leaves. Demo 186,672 B DCE-on (was 182,544), 319,480 B DCE-off (was 315,352).
 - The db handle is 104 bytes (was 96): a mutex of its own, so that one autocommit write at a time uses its lock. A thread
   that has taken a page off the free list keeps 264 bytes more, which `patra_thread_release()` gives back with the rest.
 - Comments and the roadmap: `memset` / `memcpy` have gone a word at a time since cyrius 6.7.19 (patra's own pair still
   takes fewer instructions, and stays), and patra no longer needs `ENOTSUP` from the stdlib.
 
-Rows: `tests/tcyr/patra.tcyr` +202, eight new groups and a pipe's rows in an old one, each with rows red on 1.17.4; 38
-mutants, 37 killed, the other a bound on how far a comparison reads that changes no answer. New harness `fuzz/fuzz_kill.fcyr`: random statements, a third of them killed or
-refused part-way, checked against a plain scan. 1.17.4 fails its five runs that kill; by hand, at 1,000 statements each,
-1.17.4 fails 65 runs of 90 and this none of 320.
+Rows: `tests/tcyr/patra.tcyr` +205, eight new groups and a pipe's rows in an old one, each with rows red on 1.17.4; 40
+mutants, 39 killed, the other a bound on how far a comparison reads that changes no answer. New harness
+`fuzz/fuzz_kill.fcyr`: random statements, a third of them killed or refused part-way, checked against a plain scan.
+1.17.4 fails its five runs that kill; by hand, at 1,000 statements each, 1.17.4 fails 65 runs of 90 and this none of 410.
 
-Gates, all on 6.8.0: 2,736 / 2,736 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz ·
-libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` and on hardware (pi) 2,736 / 2,736 and
-24 / 24; macOS on hardware, both architectures (ecb, ach), 2,414 / 2,414 and 24 / 24; the Windows build under wine and on
-hardware (cass) 2,405 / 2,405 and 24 / 24. Fuzz, libro and vidya pass on each.
+Gates, all on 6.8.0: 2,739 / 2,739 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz ·
+libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` and on hardware (pi) 2,739 / 2,739 and
+24 / 24; macOS on hardware, both architectures (ecb, ach), 2,417 / 2,417 and 24 / 24; the Windows build under wine and on
+hardware (cass) 2,408 / 2,408 and 24 / 24. Fuzz, libro and vidya pass on each.
 
 ## [1.17.4] - 2026-12-21 — a thread can give back what patra keeps for it; cyrius 6.8.0
 

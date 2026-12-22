@@ -823,6 +823,9 @@ var TLS_GENOUT = 0 - 1;
 # 1.17.5: the free-list pages it has taken and not written (page.cyr HeldOff), a
 # block of _pt_alloc's, 0 until there is one.  #skip-lint
 var TLS_HELD = 0 - 1;
+# 1.17.5: 1 while this thread's statement holds the statement mutex (lib.cyr
+# _stmt_lock).  #skip-lint
+var TLS_STMTMTX = 0 - 1;
 
 fn _patra_tls_ensure(): i64 {
     if (_patra_tls_ready == 1) { return 0; }
@@ -843,6 +846,8 @@ fn _patra_tls_ensure(): i64 {
         # 1.17.5: the generation it has not written yet (page.cyr).
         TLS_GENOUT = thread_local_alloc();
         TLS_HELD = thread_local_alloc();
+        # 1.17.5: whether it holds the statement mutex (lib.cyr).
+        TLS_STMTMTX = thread_local_alloc();
         # 1.17.1: ordered after the slot numbers it publishes, for a loser on a
         # weakly ordered core.
         atomic_fence();
@@ -8457,7 +8462,7 @@ fn _dml_plan(fd, hdr, entry, schema, ncols, rsz, out): i64 {
         # In order, each page is read once. The page numbers take the refs' place
         # in the buffer, behind the ref being looked at.
         _ref_sort(refs, n);
-        var last = 0;
+        var last = 0 - 1;                    # no page read yet; an entry can name page 0
         var i = 0;
         while (i < n) {
             var ref = load64(refs + i * 8);
@@ -9271,12 +9276,15 @@ fn _db_lock_ex(db): i64 {
 # Nothing else changes this descriptor's lock meanwhile: the statement holds its
 # handle's own mutex, DB_MTX, throughout.
 #
-# In a transaction no mutex is held, and the lock already is. agnos runs one
-# thread, and does not say why a lock was refused.
+# In a transaction no mutex is held, and the lock already is. That is asked of
+# this thread (TLS_STMTMTX) and not of DB_TX: a statement that began inside a
+# transaction another thread has on the same handle, and got here after its end,
+# would have let go of a mutex it never took, then taken it and kept it. agnos
+# runs one thread, and does not say why a lock was refused.
 fn _stmt_flock(db): i64 {
     var fd = _db_fd(db);
     #ifndef CYRIUS_TARGET_AGNOS
-    if (load64(db + DB_TX) == 0) {
+    if (thread_local_get(TLS_STMTMTX) != 0) {
         var lk = _pt_flock(fd, LOCK_EX + LOCK_NB);
         if (_pt_flock_contended(lk) == 0) { return lk; }
         _patra_unlock();
@@ -9576,17 +9584,23 @@ fn _tbl_open(fd, hdr, tname, tnlen, o_idx, o_spg, o_schema): i64 {
 # that opens a transaction on each. Do not re-apply it.
 #
 # 1 when the locks were taken, which _stmt_unlock is told; 0 in a transaction.
+# (With no handle there may be no TLS block either: _stmt_tx_mark.)
 fn _stmt_lock(db): i64 {
     if (db != 0) {
         if (load64(db + DB_TX) != 0) { return 0; }
         mutex_lock(db + DB_MTX);
     }
     _patra_lock();
+    if (db != 0) {
+        if (TLS_STMTMTX < 0) { _patra_tls_ensure(); }
+        thread_local_set(TLS_STMTMTX, 1);
+    }
     return 1;
 }
 
 fn _stmt_unlock(db, held): i64 {
     if (held == 0) { return 0; }
+    if (db != 0) { thread_local_set(TLS_STMTMTX, 0); }
     _patra_unlock();
     if (db != 0) { mutex_unlock(db + DB_MTX); }
     return 0;

@@ -17,7 +17,7 @@
 > (an ALTER lost the table, `PATRA_OK`); no writer waits for a file's lock with the statement mutex held (`DB_MTX`);
 > the commit generation goes out before a statement's first page (another process's page cache); `jsonl_append` to a pipe
 > on an Intel Mac and a console on Windows; a crafted file's lengths and unterminated slots bounded. New harness
-> `fuzz_kill`. 2,736 assertions; run on pi, ecb, ach and cass. Before it:
+> `fuzz_kill`. 2,739 assertions; run on pi, ecb, ach and cass. Before it:
 >
 > **v1.17.4 (2026-12-21)** — `patra_thread_release()`: a thread that ends gives back the page slab and parse scratch patra
 > kept for it (about 37 KB a thread, for the life of the process, before). cyrius 6.7.21 → 6.8.0. Closes both agnostic
@@ -440,8 +440,8 @@
   ⚠ **Do not re-add it**, and do not repeat the v1.12.11 reasoning that deferred
   a bump as "additive only, no consumer need" — for a folded module that test is
   wrong, because the pin *overrides* what consumers resolve.
-- **Binary**: **186,664 bytes** DCE-on / **319,472 bytes** DCE-off
-  (`programs/demo.cyr`, x86_64, measured at v1.17.5 under cyrius 6.8.0): +4,120 / +4,120, one page, over v1.17.4's
+- **Binary**: **186,672 bytes** DCE-on / **319,480 bytes** DCE-off
+  (`programs/demo.cyr`, x86_64, measured at v1.17.5 under cyrius 6.8.0): +4,128 / +4,128, one page, over v1.17.4's
   182,544 / 315,352 on the same pin. DCE-on, 1.17.3 built by 6.8.0 is the size of 1.17.4.
   At v1.17.3 under cyrius 6.7.21, 178,448 / 302,960, all of the change the toolchain's: 1.17.2
   built by 6.7.21 is the same size, built by 6.7.18 249,720 / 384,888. At v1.17.1 under cyrius 6.7.18, 249,720 / 384,888: +16,952 / +12,856 over v1.17.0's
@@ -581,16 +581,16 @@
   **aarch64**: since v1.15.0 every harness builds warning-free and passes under
   `qemu-aarch64` (1645/1645, 18/18, 8/8, 3/3 at v1.16.3), checked by hand; at
   v1.16.5 under `qemu-aarch64` and on real hardware (pi): 1752/1752, 18/18, 8/8, 3/3;
-  at v1.16.6 under `qemu-aarch64` (the pin): 2075/2075, 18/18; at v1.17.0 under `qemu-aarch64` (the 6.7.18 pin): 2224/2224, 24/24, 8/8, 3/3; at v1.17.1 likewise 2497/2497, 24/24, 8/8; at v1.17.3 (the 6.7.21 pin) 2502/2502, 24/24, 8/8, 3/3; at v1.17.4 (the 6.8.0 pin) 2534/2534, 24/24, 8/8, 3/3; at v1.17.5 (the same pin) 2736/2736, 24/24, 9/9, 3/3, there and on pi.
+  at v1.16.6 under `qemu-aarch64` (the pin): 2075/2075, 18/18; at v1.17.0 under `qemu-aarch64` (the 6.7.18 pin): 2224/2224, 24/24, 8/8, 3/3; at v1.17.1 likewise 2497/2497, 24/24, 8/8; at v1.17.3 (the 6.7.21 pin) 2502/2502, 24/24, 8/8, 3/3; at v1.17.4 (the 6.8.0 pin) 2534/2534, 24/24, 8/8, 3/3; at v1.17.5 (the same pin) 2739/2739, 24/24, 9/9, 3/3, there and on pi.
   **agnos** cross-builds (in CI since v1.17.3), but is not run; patra's own agnos arms run in CI compiled for Linux
   (`tests/agnos_flush.cyr`, v1.17.3). **macOS (both Mach-O)** cross-builds; the
   suite ran on ecb and ach at v1.16.4 (1,566 / 1,567, one fixture row) and at
   v1.16.5 (1,675 / 1,675, every other harness passing), built by cyrius lane
-  trees, and at v1.17.5, built by the 6.8.0 pin (2,414 / 2,414, every other harness passing). **Windows PE**
+  trees, and at v1.17.5, built by the 6.8.0 pin (2,417 / 2,417, every other harness passing). **Windows PE**
   cross-builds, and at v1.16.3 the suite ran on Windows hardware (cass) for the
   first time, built by cyrius 6.7.12 (1,556 / 1,565; the nine failures are
   pre-existing and recorded); at v1.16.4, built by the cyrius 6.7.14 release
-  tree, 1,565 / 1,565; at v1.17.3, built by the 6.7.21 pin, 2,334 / 2,334, 24 / 24, 8 / 8 fuzz and 3 / 3 programs (v1.17.4 ran under wine only: 2,366 / 2,366; v1.17.5 under wine and on cass: 2,405 / 2,405, 24 / 24, 9 / 9, 3 / 3); at v1.16.5 1,672 / 1,672, and every other harness passes there too, `fuzz_bytes`
+  tree, 1,565 / 1,565; at v1.17.3, built by the 6.7.21 pin, 2,334 / 2,334, 24 / 24, 8 / 8 fuzz and 3 / 3 programs (v1.17.4 ran under wine only: 2,366 / 2,366; v1.17.5 under wine and on cass: 2,408 / 2,408, 24 / 24, 9 / 9, 3 / 3); at v1.16.5 1,672 / 1,672, and every other harness passes there too, `fuzz_bytes`
   included once it stopped writing past the end of its file (CHANGELOG [1.16.5]). Built by a cyrius before 6.7.12 (the pin was 6.7.10 until v1.17.0; it is 6.8.0)
   Windows has no `flock`: single-process, no WAL replay. From 6.7.12 `xflock` is
   `LockFileEx`, recovery runs under it, and since v1.16.3 a contended open is
@@ -624,16 +624,16 @@ the tree stood at 8,111 at v1.14.3, and the sweep removed 16 lines net.
 
 ## Tests / Fuzz / Bench
 
-- **Unit**: `tests/tcyr/patra.tcyr` — **2736 / 2736** assertions pass under
-  cyrius 6.8.0 (v1.17.5: +202, eight new groups — `test_index_never_holds_too_few`, `test_dml_checks_the_rows_it_plans_on`,
+- **Unit**: `tests/tcyr/patra.tcyr` — **2739 / 2739** assertions pass under
+  cyrius 6.8.0 (v1.17.5: +205, eight new groups — `test_index_never_holds_too_few`, `test_dml_checks_the_rows_it_plans_on`,
   `test_ordered_walk_meets_equal_entries`, `test_freed_page_follows_a_free_one`, `test_waiting_writer_holds_nobody_up`,
   `test_pcache_sees_a_killed_writer`, `test_crafted_length_is_bounded_by_the_file`, `test_slot_without_a_nul` — and a
   pipe's rows in `test_failed_sync_reported`; 2534 at v1.17.4: +32, what a thread keeps; 2502 at v1.17.3; plus 16 / 16 in `tests/agnos_flush.cyr`, patra's agnos arms compiled for Linux from a
   staged copy of `src/`, its own CI step since v1.17.3; 6 / 6 in `tests/tcyr/patra_raw_include.tcyr`, which CI runs from a
   manifest-less staging dir, and 18 / 18 in `tests/tcyr/patra_uninit.tcyr`, a process that never calls
-  `patra_init`, its own CI step since v1.16.1 — 24 / 24 since v1.17.0, which calls the six write entry points on a 0 handle), and 2736 / 2736 on aarch64 under `qemu-aarch64` and on pi (by hand, v1.17.5; 2534 / 2534 at v1.17.4; 2497 / 2497 at v1.17.1;
+  `patra_init`, its own CI step since v1.16.1 — 24 / 24 since v1.17.0, which calls the six write entry points on a 0 handle), and 2739 / 2739 on aarch64 under `qemu-aarch64` and on pi (by hand, v1.17.5; 2534 / 2534 at v1.17.4; 2497 / 2497 at v1.17.1;
   2224 / 2224 at v1.17.0; 2075 / 2075 at v1.16.6; 1752 / 1752 there and on pi at v1.16.5).
-  The Windows build under wine and on cass (v1.17.5): 2,405 / 2,405, `patra_uninit` 24 / 24; macOS on ecb and ach (v1.17.5): 2,414 / 2,414, 24 / 24; under wine (v1.17.4): 2,366 / 2,366, `patra_uninit` 24 / 24; under wine and on cass (v1.17.3): 2,334 / 2,334, `patra_uninit` 24 / 24; under wine (v1.17.1): 2,329 / 2,329, `patra_uninit` 24 / 24 (the Linux-only rows compile out; 2,108 / 2,108 at v1.17.0).
+  The Windows build under wine and on cass (v1.17.5): 2,408 / 2,408, `patra_uninit` 24 / 24; macOS on ecb and ach (v1.17.5): 2,417 / 2,417, 24 / 24; under wine (v1.17.4): 2,366 / 2,366, `patra_uninit` 24 / 24; under wine and on cass (v1.17.3): 2,334 / 2,334, `patra_uninit` 24 / 24; under wine (v1.17.1): 2,329 / 2,329, `patra_uninit` 24 / 24 (the Linux-only rows compile out; 2,108 / 2,108 at v1.17.0).
   On Windows (cass, built by cyrius 6.7.12, v1.16.3) 1,556 / 1,565: nine pre-existing failures, recorded in
   CHANGELOG [1.16.3]; at v1.16.4, built by the cyrius 6.7.14 release tree, 1,565 / 1,565 (one row skipped by name
   there, its premise asserted in its place); at v1.16.5 1,672 / 1,672, and `patra_uninit` 18 / 18 and raw-include 6 / 6
@@ -842,7 +842,7 @@ written by an older patra, which does not read that half.
 
 | Version | Date | Summary |
 |---------|------|---------|
-| 1.17.5 | 2026-12-22 | **What a killed or waiting statement could cost.** An `INSERT` or `UPDATE` after a killed `DELETE` shared an index entry with the row that had moved, and no lookup found that row again (since 1.17.1); `UPDATE` / `DELETE` by an index could visit a page that no longer held the row and answer `PATRA_OK`; an ordered `LIMIT` query gave a row twice; a killed statement's free list became a cycle and ALTER lost the table; an autocommit write to a second database from inside a transaction could wait for ever; another process's page cache kept serving what a killed writer had changed; `jsonl_append` to a pipe (Intel Mac) or a console (Windows) reported a failure. A crafted file's lengths and unterminated slots are bounded. 2,736 assertions, 9 fuzz harnesses, run on pi, ecb, ach and cass. |
+| 1.17.5 | 2026-12-22 | **What a killed or waiting statement could cost.** An `INSERT` or `UPDATE` after a killed `DELETE` shared an index entry with the row that had moved, and no lookup found that row again (since 1.17.1); `UPDATE` / `DELETE` by an index could visit a page that no longer held the row and answer `PATRA_OK`; an ordered `LIMIT` query gave a row twice; a killed statement's free list became a cycle and ALTER lost the table; an autocommit write to a second database from inside a transaction could wait for ever; another process's page cache kept serving what a killed writer had changed; `jsonl_append` to a pipe (Intel Mac) or a console (Windows) reported a failure. A crafted file's lengths and unterminated slots are bounded. 2,739 assertions, 9 fuzz harnesses, run on pi, ecb, ach and cass. |
 | 1.17.4 | 2026-12-21 | **`patra_thread_release()`; cyrius 6.7.21 → 6.8.0.** A thread that had called patra kept its page slab and parse scratch after it ended, about 37 KB each, 256 B of it on the bump heap; called last on a thread, the new call gives all of it back (the filed repro: 610 blocks and 3,744 KiB for 100 threads → 0 blocks). agnostic's other filing, a resident set growing by a different amount each run, is transparent huge pages: 1.16.6 varies the same way, and patra's live memory is flat. 2,534 assertions. |
 | 1.17.3 | 2026-12-18 | **On agnos, a flush of an fd that is no file is no failure; cyrius 6.7.18 → 6.7.21.** fsync#115 (cyrius 6.7.22 on agnos 1.57.18) answers -1 for a failed flush and for the console, a pipe or a socket alike, so `jsonl_append` there answered `PATRA_ERR_IO` for a written record; `_pt_fdatasync`'s agnos arm asks the fd's kind. Found by cyrius 6.7.22's agnos lane. 2,502 assertions, + 16 in `tests/agnos_flush.cyr`. |
 | 1.17.2 | 2026-12-12 | **`jsonl_read` asks for at most 1 GiB per read** (`_pt_rw_chunk`): macOS refused a count over INT_MAX and Windows wrapped 2^32 to 0, so a file over 2 GiB read nothing. Found by cyrius 6.7.19. 2,502 assertions. |
@@ -915,9 +915,9 @@ Full history in [`../../CHANGELOG.md`](../../CHANGELOG.md). Pre-1.6 narrative in
 
 ## CI / verification hosts
 
-- **CI**: x86_64 Linux only — `cyrius build` + **format check** (per-file loop, added v1.13.7) + lint (**hard gate** since v1.10.1 — any `warn` fails) + **no raw syscalls / numeric open flags** (v1.15.0; comment-stripped scan of `src/`, `tests/`, `fuzz/`, `programs/`, mutation-verified) + 2736 tests (`--timeout 300`; count at v1.17.5) + the **no-`patra_init` process** (`patra_uninit.tcyr`, v1.16.1) + **the agnos arms run on Linux and the agnos cross-build** (`tests/agnos_flush.cyr`, v1.17.3, mutation-verified) + **test-count-vs-state.md assertion** + 8 fuzz + 46 benchmarks + libro + vidya integration + **`dist/` sync and sidecar-leaf check** + **no dangling links between the docs** (v1.16.2; out-of-repo links skipped, four historical ones allowlisted) + **version consistency** across VERSION / cyrius.cyml / CHANGELOG top entry / README `[deps.patra]` tag / dist header (the last four added v1.13.7, each verified to fail when it should). Toolchain installed via the upstream `install.sh`, version sourced from the `cyrius.cyml` pin; deps resolved via `cyrius deps`.
+- **CI**: x86_64 Linux only — `cyrius build` + **format check** (per-file loop, added v1.13.7) + lint (**hard gate** since v1.10.1 — any `warn` fails) + **no raw syscalls / numeric open flags** (v1.15.0; comment-stripped scan of `src/`, `tests/`, `fuzz/`, `programs/`, mutation-verified) + 2739 tests (`--timeout 300`; count at v1.17.5) + the **no-`patra_init` process** (`patra_uninit.tcyr`, v1.16.1) + **the agnos arms run on Linux and the agnos cross-build** (`tests/agnos_flush.cyr`, v1.17.3, mutation-verified) + **test-count-vs-state.md assertion** + 8 fuzz + 46 benchmarks + libro + vidya integration + **`dist/` sync and sidecar-leaf check** + **no dangling links between the docs** (v1.16.2; out-of-repo links skipped, four historical ones allowlisted) + **version consistency** across VERSION / cyrius.cyml / CHANGELOG top entry / README `[deps.patra]` tag / dist header (the last four added v1.13.7, each verified to fail when it should). Toolchain installed via the upstream `install.sh`, version sourced from the `cyrius.cyml` pin; deps resolved via `cyrius deps`.
 - **Release**: tag-driven on `[0-9]*`; verifies `VERSION == cyrius.cyml package.version == git tag`; ships source tarball + `dist/patra.cyr` bundle + DCE demo binary + SHA256SUMS. Same `install.sh` toolchain step as CI.
-- **aarch64**: verified by hand, not in CI. Since v1.15.0 the unit suite, all 8 fuzz harnesses and the 3 programs build warning-free for aarch64 and run green under `qemu-aarch64` on the verification host (re-run at v1.17.5 under 6.8.0, and on pi: 2736 / 2736, `patra_uninit` 24 / 24, 9 / 9, 3 / 3; at v1.17.4 under 6.8.0: 2534 / 2534, `patra_uninit` 24 / 24, 8 / 8, 3 / 3; at v1.17.3 under 6.7.21: 2502 / 2502, `patra_uninit` 24 / 24, 8 / 8, 3 / 3; at v1.17.1 under 6.7.18: 2497 / 2497, `patra_uninit` 24 / 24, 8 / 8; at v1.17.0 2224 / 2224, 24 / 24, 8 / 8, 3 / 3; at v1.16.3 under 6.7.10: 1645 / 1645, `patra_uninit` 18 / 18, 8 / 8, 3 / 3; at v1.16.5, built by a cyrius 6.7.15 lane tree, 1752 / 1752 there and on pi, every harness and the bench passing; at v1.16.6 under 6.7.10, 2075 / 2075 and `patra_uninit` 18 / 18 under `qemu-aarch64`). Before 1.15.0 most of them did not compile there.
+- **aarch64**: verified by hand, not in CI. Since v1.15.0 the unit suite, all 8 fuzz harnesses and the 3 programs build warning-free for aarch64 and run green under `qemu-aarch64` on the verification host (re-run at v1.17.5 under 6.8.0, and on pi: 2739 / 2739, `patra_uninit` 24 / 24, 9 / 9, 3 / 3; at v1.17.4 under 6.8.0: 2534 / 2534, `patra_uninit` 24 / 24, 8 / 8, 3 / 3; at v1.17.3 under 6.7.21: 2502 / 2502, `patra_uninit` 24 / 24, 8 / 8, 3 / 3; at v1.17.1 under 6.7.18: 2497 / 2497, `patra_uninit` 24 / 24, 8 / 8; at v1.17.0 2224 / 2224, 24 / 24, 8 / 8, 3 / 3; at v1.16.3 under 6.7.10: 1645 / 1645, `patra_uninit` 18 / 18, 8 / 8, 3 / 3; at v1.16.5, built by a cyrius 6.7.15 lane tree, 1752 / 1752 there and on pi, every harness and the bench passing; at v1.16.6 under 6.7.10, 2075 / 2075 and `patra_uninit` 18 / 18 under `qemu-aarch64`). Before 1.15.0 most of them did not compile there.
 - **agnos, macOS (x86_64 + arm64 Mach-O)**: cross-built (agnos in CI since v1.17.3, macOS by hand), never run in this repo (the cyrius 6.7.14 stdlib lane ran the suite on ecb and ach at v1.16.4: 1,566 / 1,567, one fixture row, recorded in CHANGELOG [1.16.4]; the cyrius 6.7.15 lanes at v1.16.5: 1,675 / 1,675, every other harness passing). **Windows PE**: cross-built by hand; the suite run on Windows hardware (cass) at v1.16.3, built by cyrius 6.7.12, and at v1.16.4, built by the cyrius 6.7.14 release tree (1,565 / 1,565); at v1.16.5 1,672 / 1,672 and every other harness, `fuzz_bytes` included (CHANGELOG [1.16.5]) — not in CI. Per-target gaps: [`roadmap.md` *Platforms*](roadmap.md#platforms--what-patra-guarantees-where).
 
 ## Known footguns / latent issues
