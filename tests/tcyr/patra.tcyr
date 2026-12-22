@@ -7677,9 +7677,9 @@ fn test_failed_sync_reported() {
     fl_free(h);
     #ifdef CYRIUS_TARGET_WIN
     # Windows' flush answers -1 for NUL and for a real failure alike: no errno
-    # tells nothing-to-sync from a failed sync, so _pt_sync_nothing_to_sync has
-    # no Windows arm (a read-only handle answers the same -1: an exemption would
-    # excuse a real failure). The row's premise is asserted and the row skipped.
+    # tells nothing-to-sync from a failed sync (a read-only handle answers the
+    # same -1), and NUL has a position as a file does, which a console or a pipe
+    # has not (1.17.5). The row's premise is asserted and the row skipped.
     assert_lt(xfsync(nul), 0, "NUL refuses the flush (the premise of the skipped row)");
     var _nts = "  SKIP (windows): jsonl_append, nothing to sync — the flush has no errno to tell it from a failure\n";
     sys_write(1, _nts, strlen(_nts));
@@ -7700,6 +7700,29 @@ fn test_failed_sync_reported() {
     store64(jt, COL_INT);
     assert_eq(jsonl_append_obj(nul, jk, jv, jt, 1), PATRA_ERR_IO, "jsonl_append_obj passes it on");
     _sync_ok();
+
+    # A pipe has nothing to sync, whatever its flush answers (1.17.5): EINVAL on
+    # Linux and an arm64 Mac, ENOTSUP on an Intel one, which jsonl_append took
+    # for a failure. The seam's EIO stands for an answer it does not know. (The
+    # Windows stdlib has no sys_pipe.)
+    #ifndef CYRIUS_TARGET_WIN
+    var pp[16];
+    assert_eq(sys_pipe(&pp), 0, "a pipe");
+    var pr = load32(&pp);
+    var pw = load32(&pp + 4);
+    var pb[8];
+    assert_eq(jsonl_append(pw, "{}", 2), PATRA_OK, "jsonl_append to it (1 on an Intel Mac)");
+    store64(&pb, 0);
+    assert_eq(sys_read(pr, &pb, 8), 3, "writes the record");
+    _sync_fail(pw, 0);
+    assert_eq(jsonl_append(pw, "[]", 2), PATRA_OK, "and whatever its flush answers");
+    _sync_ok();
+    store64(&pb, 0);
+    assert_eq(sys_read(pr, &pb, 8), 3, "it has it, too");
+    assert_eq(memeq(&pb, "[]", 2), 1, "the one written");
+    sys_close(pr);
+    sys_close(pw);
+    #endif
     fl_free(jk);
     fl_free(jv);
     fl_free(jt);

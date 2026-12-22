@@ -23,8 +23,8 @@ fn jsonl_close(fd): i64 {
 
 # Append raw data + newline with exclusive lock. PATRA_ERR_IO if a write or the
 # sync fails (1.16.2: they were unchecked, so a partial or unsynced record
-# returned PATRA_OK). An fd with nothing to sync — a pipe or terminal, where
-# fdatasync is EINVAL — is not a failure.
+# returned PATRA_OK). An fd with nothing to sync — a pipe, a socket, a terminal —
+# is not a failure (file.cyr _pt_sync_nothing_to_sync).
 #
 # 1.17.1: the record and its newline go in one write, and a file that does not
 # end in a newline gets one first. An append that was cut short — a full disk, a
@@ -46,7 +46,7 @@ fn jsonl_append(fd, data, len): i64 {
     if (r == PATRA_OK) {
         var sr = _pt_fdatasync(fd);
         if (sr < 0) {
-            if (_pt_sync_nothing_to_sync(sr) == 0) { r = PATRA_ERR_IO; }
+            if (_pt_sync_nothing_to_sync(fd, sr) == 0) { r = PATRA_ERR_IO; }
         }
     }
     patra_unlock(fd);

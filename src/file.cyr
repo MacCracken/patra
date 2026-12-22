@@ -256,20 +256,26 @@ var _pt_sync_fail_on = 0;
 var _pt_sync_fail_fd = 0;
 var _pt_sync_fail_skip = 0;
 
-# Did a sync fail only because the fd has nothing to sync — a pipe, socket or
-# terminal, which Linux's fdatasync refuses with EINVAL? For a caller that may
-# be handed such an fd (jsonl_append); a database file is always a regular file,
-# and its syncs never take this exemption. EINVAL comes from the stdlib's errno
-# table. ⚠ macOS answers a pipe with ENOTSUP, which that table lacks, so there a
-# pipe still fails (roadmap: To file upstream); the macOS arm covers EINVAL
-# only. Windows has no errno to test (1.16.2 review). agnos has none either: there
-# _pt_fdatasync asks the fd's kind and answers 0 itself (1.17.3).
-fn _pt_sync_nothing_to_sync(r): i64 {
+# The sync of `fd` failed with `r`: only because it has nothing to sync — a pipe,
+# socket or terminal, which Linux's fdatasync refuses with EINVAL? For a caller
+# that may be handed such an fd (jsonl_append); a database file is always a
+# regular file, and its syncs never take this exemption. EINVAL comes from the
+# stdlib's errno table.
+#
+# 1.17.5: or because it has no position, which is what the three have in common on
+# every target. An Intel Mac refuses a pipe's sync with ENOTSUP, which that table
+# has no name for, and Windows a console's with no errno to go by: the record was
+# written, and jsonl_append answered PATRA_ERR_IO. agnos needs no asking:
+# _pt_fdatasync asks the fd's kind there and answers 0 itself (1.17.3).
+fn _pt_sync_nothing_to_sync(fd, r): i64 {
     #ifdef CYRIUS_TARGET_LINUX
     if (r == 0 - EINVAL) { return 1; }
     #endif
     #ifdef CYRIUS_TARGET_MACOS
     if (r == 0 - EINVAL) { return 1; }
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (xlseek(fd, 0, 1) < 0) { return 1; }
     #endif
     return 0;
 }
