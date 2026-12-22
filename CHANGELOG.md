@@ -5,6 +5,49 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.4] - 2026-12-21 — a thread can give back what patra keeps for it; cyrius 6.8.0
+
+### Added
+
+- **`patra_thread_release()`**: a thread that has called patra calls it last, before it ends, and patra keeps nothing for
+  it. Each thread's page slab and SQL parse scratch were set up on its first statement and never freed, and the stdlib
+  runs nothing at a thread's end, so every thread that ran one `INSERT` left about 37 KB resident for the life of the
+  process. agnostic 0.4.6 runs a crew's tasks on threads of their own, and moved its journal writes to one long-lived
+  thread to avoid it. The filed repro, 100 threads with one `INSERT` each: 610 live blocks and 3,744 KiB kept without
+  the call, 0 blocks and 8 KiB with it, and 0 KiB for the next 100.
+  It returns `PATRA_OK`, does nothing on a thread that has nothing, and leaves handles, prepared statements, result sets
+  and an open transaction usable; that thread's next statement sets the scratch up again. A fixed pool of threads does
+  not need it, and a program that does not call it behaves as before.
+  Issue [`2026-12-21-agnostic-thread-keeps-slab-and-scratch-after-exit.md`](docs/development/issues/archive/2026-12-21-agnostic-thread-keeps-slab-and-scratch-after-exit.md).
+
+### Changed
+
+- The page slab's array comes from the freelist (`_pt_alloc`). It was `alloc()`'d: 256 B a thread on the bump heap, which
+  has no free. A refused one is handled as before.
+- cyrius pin 6.7.21 → **6.8.0**. No source line changed for the move: 1.17.3 passed every gate on 6.8.0 before this
+  release's first change. `cyrius.lock` holds 34 files (`lib/fatal.cyr` is new in the closure, 27 of the other 33
+  changed); the folded sakshi is 2.7.1 still. Demo 182,544 B DCE-on (was 178,448), all of it the toolchain's: 1.17.3
+  built by 6.8.0 is the same size. DCE-off 315,352 B (was 302,960).
+- No existing call and nothing in the file format changes. No benchmark moves: all 46 rows are within 5 % of
+  before (minimum of four runs each, held to one group of cores).
+
+### Investigated
+
+- **agnostic's resident set growing by a different amount each run under 1.17.3 is not patra's.** It is the kernel's
+  transparent huge pages: one 2 MiB step inside the load test's window reads as 466 B a crew, and 1.16.6 varies the same
+  way (938 to 1,444 B in four runs; 1.17.3, 448 to 1,449). With huge pages off for the server both read about 715 B at
+  the median of 16 runs, and patra's own live memory moves by at most 7 KiB over 4,500 crews.
+  Issue [`2026-12-21-agnostic-resident-growth-varies-under-1.17.3.md`](docs/development/issues/archive/2026-12-21-agnostic-resident-growth-varies-under-1.17.3.md).
+
+Rows: `tests/tcyr/patra.tcyr` +32. `test_thread_release_keeps_nothing` and `test_thread_release_then_anything` go red
+under seven mutants of the change; `test_pool_retention_bounded` holds a pool thread to 10 pages over agnostic's
+statement mix. The refused-allocation sweep of a new thread reaches the slab's array through the seam, where it used
+`ALLOC_MAX`.
+
+Gates, all on 6.8.0: 2,534 / 2,534 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 8 / 8 fuzz ·
+libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` 2,534 / 2,534 and 24 / 24; the Windows
+build under wine 2,366 / 2,366 and 24 / 24; fuzz, libro and vidya pass on each. Not run on hardware other than x86_64.
+
 ## [1.17.3] - 2026-12-18 — on agnos, a flush of an fd that is no file is no failure
 
 ### Fixed

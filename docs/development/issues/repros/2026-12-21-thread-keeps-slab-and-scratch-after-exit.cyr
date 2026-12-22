@@ -1,0 +1,106 @@
+# patra 1.17.3 (dist/patra.cyr at its tag) on cyrius 6.7.24: each thread that runs one statement keeps its page slab and
+# its SQL scratch after it exits, and nothing gives them back.
+#
+# Runs 100 threads that never call patra, 100 short-lived threads with one INSERT each, the same 100 INSERTs on one
+# thread, and 100 more short-lived threads. Prints what each round kept: live freelist blocks (counted exactly in poison
+# mode), bytes on the bump heap, and the resident set.
+# Linux (it reads /proc/self/statm). Run as filed from a scratch directory holding dist/patra.cyr at the tag, a cyrius.cyml
+# pinning 6.7.24 and a lib/ from `cyrius lib sync --full`: mkdir -p build && cyrius build repro.cyr build/repro && build/repro
+include "dist/patra.cyr"
+include "lib/thread.cyr"
+
+var _db = 0;
+var _mtx = 0;
+var _n = 0;
+
+fn pr(label, v) {
+    print(label, strlen(label));
+    print(" = ", 3);
+    fmt_int(v);
+    print("\n", 1);
+    return 0;
+}
+
+# The resident set in KiB, from /proc/self/statm (Linux).
+fn rss_kib(): i64 {
+    var buf[128];
+    var fd = file_open("/proc/self/statm", 0, 0);
+    if (fd < 0) { return 0 - 1; }
+    var n = file_read(fd, &buf, 127);
+    file_close(fd);
+    if (n <= 0) { return 0 - 1; }
+    var i = 0;
+    while (i < n && load8(&buf + i) != 32) { i = i + 1; }
+    i = i + 1;
+    var pages = 0;
+    while (i < n && load8(&buf + i) >= 48 && load8(&buf + i) <= 57) {
+        pages = pages * 10 + (load8(&buf + i) - 48);
+        i = i + 1;
+    }
+    return pages * 4;
+}
+
+fn insert_one(arg): i64 {
+    mutex_lock(_mtx);
+    patra_exec(_db, "INSERT INTO t (id, s) VALUES (1, 'a row of some length')");
+    _n = _n + 1;
+    mutex_unlock(_mtx);
+    return 0;
+}
+
+# A thread that never calls patra: what the threads themselves keep, if anything.
+fn idle(arg): i64 {
+    return 0;
+}
+
+fn insert_many(count): i64 {
+    var i = 0;
+    while (i < count) {
+        insert_one(0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Run `threads` threads one after another, each calling fp(arg), and print what they kept.
+fn round(label, threads, fp, arg): i64 {
+    var blocks = fl_live_count();
+    var bump = alloc_used();
+    var rss = rss_kib();
+    var i = 0;
+    while (i < threads) {
+        var t = thread_create(fp, arg);
+        if (t == 0) { pr("thread_create failed at", i); return 0 - 1; }
+        thread_join(t);
+        i = i + 1;
+    }
+    println(label);
+    pr("  live freelist blocks kept", fl_live_count() - blocks);
+    pr("  bump bytes kept", alloc_used() - bump);
+    pr("  resident KiB kept", rss_kib() - rss);
+    return 0;
+}
+
+fn main(): i64 {
+    alloc_init();
+    thread_local_init();
+    patra_init();
+    fl_poison_enable();
+    _mtx = mutex_new();
+    var path = "build/repro-slab.patra";
+    xunlink(path);
+    _db = patra_open(path);
+    pr("open", _db != 0);
+    pr("create", patra_exec(_db, "CREATE TABLE t (id INT, s STR)"));
+    insert_many(10);   # the main thread's own slab and scratch, set up once, before anything is counted
+    round("100 threads that never call patra", 100, &idle, 0);
+    round("100 threads, one INSERT each", 100, &insert_one, 0);
+    round("1 thread, 100 INSERTs", 1, &insert_many, 100);
+    round("100 more threads, one INSERT each", 100, &insert_one, 0);
+    pr("rows", _n + 0);
+    patra_close(_db);
+    return 0;
+}
+
+var r = main();
+sys_exit_group(r);

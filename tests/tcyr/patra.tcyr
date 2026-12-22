@@ -9217,14 +9217,11 @@ fn _sw_qsum(db, rs): i64 {
 # page-slab stack (_pg_slab_init); a child forked from the suite has both, so
 # the statement sweep never reaches them. A fresh thread does. Both were
 # unchecked: a refused scratch was tokenized into, a refused stack pushed into.
-# ctx: [0] db, [8] 1 = refuse the slab stack (ALLOC_MAX), [16] result codes.
+# ctx: [0] db, [16] result codes.
 fn _sw_thr_worker(ctx): i64 {
     var db = load64(ctx);
-    var cap0 = ALLOC_MAX;
-    if (load64(ctx + 8) != 0) { ALLOC_MAX = 8; }
     var r1 = patra_exec(db, "INSERT INTO a VALUES (500, 'yy', 'some text 500')");
     var rs = patra_query(db, "SELECT * FROM a WHERE x = 500");
-    ALLOC_MAX = cap0;
     var bad = 0;
     if (r1 == PATRA_OK) {
         if (rs != 0) { if (patra_result_count(rs) != 1) { bad = 1; } }
@@ -9243,10 +9240,8 @@ fn _sw_tchild(k, slab, once): i64 {
     store64(ctx + 8, slab);
     store64(ctx + 16, 0);
     _pt_alloc_fail_hits = 0;
-    _pt_alloc_fail_pages = 1;
-    if (slab == 0) {
-        if (once != 0) { _alloc_fail_once(k); } else { _alloc_fail(k); }
-    }
+    if (slab == 0) { _pt_alloc_fail_pages = 1; }
+    if (once != 0) { _alloc_fail_once(k); } else { _alloc_fail(k); }
     var th = thread_create(&_sw_thr_worker, ctx);
     thread_join(th);
     _alloc_ok();
@@ -9259,18 +9254,18 @@ fn _sw_tchild(k, slab, once): i64 {
     return code;
 }
 
-# Refused from k on, then (the scratch case) only at k: the parse buffer is
-# taken after the token array, and refusing both hides a refused array.
+# Refused from k on, then only at k: the parse buffer is taken after the token
+# array, and refusing both hides a refused array. `slab` 1 leaves the page
+# buffers to the slab path, where pg_alloc asks for the slab's array first
+# (1.17.4: it comes from _pt_alloc, so the seam reaches it; it was alloc()'d,
+# and ALLOC_MAX refused it).
 fn _sw_thread(slab): i64 {
     if (_sw_template(8) == 0) { return 0 - 2; }
     var bad = _sw_thread1(slab, 0);
-    if (slab == 0) {
-        var b2 = _sw_thread1(slab, 1);
-        if (bad < 0) { return bad; }
-        if (b2 < 0) { return b2; }
-        bad = bad + b2;
-    }
-    return bad;
+    var b2 = _sw_thread1(slab, 1);
+    if (bad < 0) { return bad; }
+    if (b2 < 0) { return b2; }
+    return bad + b2;
 }
 
 fn _sw_thread1(slab, once): i64 {
@@ -9286,7 +9281,6 @@ fn _sw_thread1(slab, once): i64 {
         var code = w >> 8;
         if ((w & 127) != 0) { code = 100 + (w & 127); }
         if (code == 0) { done = 1; }
-        if (slab != 0) { if (code == 1) { done = 1; } }
         if (code >= 2) { bad = bad + 1; }
         k = k + 1;
         if (k > 3000) {
@@ -9415,8 +9409,8 @@ fn test_statements_survive_refused_allocations() {
     assert_eq(_sw_all(14), 0, "ALTER DROP COLUMN on an indexed table");
     assert_eq(_sw_all(13), 0, "patra_open of a database, and of a new one");
     assert_eq(_sw_jsonl(), 0, "jsonl_read and jsonl_count");
-    assert_eq(_sw_thread(0), 0, "a new thread's first statements: its parse scratch refused");
-    assert_eq(_sw_thread(1), 0, "and its page-slab stack refused");
+    assert_eq(_sw_thread(0), 0, "a new thread's first statements: its parse scratch, or its page slab's array, refused");
+    assert_eq(_sw_thread(1), 0, "and with the page buffers left to the slab");
     assert_eq(_sw_query("SELECT z, x FROM a ORDER BY x DESC LIMIT 20"), 0,
       "a refused query fails, never answers wrongly: ORDER BY, LIMIT, projection, TEXT");
     assert_eq(_sw_query("SELECT * FROM a WHERE y LIKE 'y%' ORDER BY y, x DESC"), 0,
@@ -12688,6 +12682,233 @@ fn test_open_creates_once() {
     return 0;
 }
 
+# -- v1.17.4: what a thread keeps ------------------------------
+#
+# agnostic 0.4.6: every thread that had called patra kept its page slab and its
+# parse scratch after it ended, about 37 KB, for the life of the process.
+# patra_thread_release gives both back. The blocks are counted in the
+# freelist's poison mode, which keeps an exact count of live ones and reports a
+# write to a freed one; bytes on the bump heap, where the slab's array came
+# from, by alloc_used.
+# docs/development/issues/archive/2026-12-21-agnostic-thread-keeps-slab-and-scratch-after-exit.md
+var _trpath = _scr("/tmp/patra_threlease_test.patra");
+var _tr_mtx = 0;
+var _tr_bad = 0;
+var _tr_max = 0;       # the most pages any pool thread's slab held
+var _tr_seq = 0;       # the last crew's number: one statement mix runs at a time
+
+# One statement of every kind a crew's thread runs in agnostic: an indexed STR
+# key, TEXT, prepared with binds.
+fn _tr_mix(db): i64 {
+    var bad = 0;
+    _tr_seq = _tr_seq + 1;
+    var key[32];
+    _pt_zero(&key, 32);
+    var n = fmt_int_buf(_tr_seq, &key);
+    var st = patra_prepare(db, "INSERT INTO crews (crew_id, status, doc) VALUES (?, ?, ?)");
+    patra_bind_text(st, 0, &key, n);
+    patra_bind_int(st, 1, _tr_seq);
+    patra_bind_text(st, 2, "a document of some length", 25);
+    if (patra_exec_prepared(db, st) != PATRA_OK) { bad = bad + 1; }
+    patra_finalize(st);
+    if (patra_exec(db, "INSERT INTO inflight (id, s) VALUES (1, 'a row')") != PATRA_OK) { bad = bad + 1; }
+    st = patra_prepare(db, "SELECT doc FROM crews WHERE crew_id = ?");
+    patra_bind_text(st, 0, &key, n);
+    var rs = patra_query_prepared(db, st);
+    patra_finalize(st);
+    if (rs == 0) { bad = bad + 1; }
+    else {
+        if (patra_result_count(rs) != 1) { bad = bad + 1; }
+        elif (patra_result_get_text_len(rs, 0, 0) != 25) { bad = bad + 1; }
+        patra_result_free(rs);
+    }
+    st = patra_prepare(db, "UPDATE crews SET status = 0 WHERE crew_id = ?");
+    patra_bind_text(st, 0, &key, n);
+    if (patra_exec_prepared(db, st) != PATRA_OK) { bad = bad + 1; }
+    patra_finalize(st);
+    if (patra_exec(db, "DELETE FROM inflight WHERE id = 1") != PATRA_OK) { bad = bad + 1; }
+    return bad;
+}
+
+fn _tr_idle(arg): i64 { return 0; }
+
+fn _tr_keeps(db): i64 {
+    _tr_bad = _tr_bad + _tr_mix(db);
+    return 0;
+}
+
+fn _tr_releases(db): i64 {
+    _tr_bad = _tr_bad + _tr_mix(db);
+    if (patra_thread_release() != PATRA_OK) { _tr_bad = _tr_bad + 1; }
+    return 0;
+}
+
+# Released, then used again, then released twice.
+fn _tr_reuses(db): i64 {
+    patra_thread_release();                        # nothing set up yet
+    _tr_bad = _tr_bad + _tr_mix(db);
+    patra_thread_release();
+    _tr_bad = _tr_bad + _tr_mix(db);
+    patra_thread_release();
+    patra_thread_release();
+    return 0;
+}
+
+# `n` threads one after another, each running fp(db): the blocks they left at
+# `blocks`, and the bump bytes at `bump`.
+fn _tr_round(n, fp, db, blocks, bump): i64 {
+    var b0 = fl_live_count();
+    var u0 = alloc_used();
+    for (var i = 0; i < n; i = i + 1) {
+        var th = thread_create(fp, db);
+        if (th == 0) { _tr_bad = _tr_bad + 1; } else { thread_join(th); }
+    }
+    store64(blocks, fl_live_count() - b0);
+    store64(bump, alloc_used() - u0);
+    return 0;
+}
+
+fn _tr_pool(db): i64 {
+    for (var i = 0; i < 40; i = i + 1) {
+        mutex_lock(_tr_mtx);
+        _tr_bad = _tr_bad + _tr_mix(db);
+        mutex_unlock(_tr_mtx);
+    }
+    mutex_lock(_tr_mtx);
+    var top = thread_local_get(TLS_SLAB_TOP);
+    if (top > _tr_max) { _tr_max = top; }
+    mutex_unlock(_tr_mtx);
+    patra_thread_release();
+    return 0;
+}
+
+fn _tr_open(): i64 {
+    xunlink(_trpath);
+    var db = patra_open(_trpath);
+    patra_exec(db, "CREATE TABLE crews (crew_id STR, status INT, doc TEXT)");
+    patra_exec(db, "CREATE INDEX ON crews (crew_id)");
+    patra_exec(db, "CREATE TABLE inflight (id INT, s STR)");
+    return db;
+}
+
+fn test_thread_release_keeps_nothing() {
+    test_group("a thread that calls patra_thread_release keeps nothing (1.17.4)");
+    var db = _tr_open();
+    assert(db != 0, "open");
+    _tr_bad = 0;
+    var ib = 0; var iu = 0; var kb = 0; var ku = 0;
+    var rb = 0; var ru = 0; var ub = 0; var uu = 0;
+    fl_poison_reset();
+    fl_poison_enable();
+    _tr_mix(db);                                # this thread's own, set up before the count
+    # Threads that never call patra, for what the threads themselves keep.
+    _tr_round(20, &_tr_idle, db, &ib, &iu);
+    _tr_round(20, &_tr_keeps, db, &kb, &ku);
+    _tr_round(20, &_tr_releases, db, &rb, &ru);
+    _tr_round(20, &_tr_reuses, db, &ub, &uu);
+    fl_poison_disable();
+    assert(kb - ib >= 20 * 3, "without the release each thread leaves its scratch and its slab");
+    assert_eq(ku, iu, "none of it on the bump heap, which cannot free");
+    assert_eq(rb, ib, "released: no block is left");
+    assert_eq(ru, iu, "and no byte of the bump heap");
+    assert_eq(ub, ib, "released, used, released twice: no block is left");
+    assert_eq(uu, iu, "and no byte of the bump heap");
+    assert_eq(_tr_bad, 0, "and every statement answered right");
+    assert_eq(fl_poison_violations(), 0, "nothing wrote to memory given back");
+    patra_close(db);
+    xunlink(_trpath);
+    return 0;
+}
+
+# After a release the thread is as one that has never called patra, whatever it
+# calls next — and what the caller holds is still good.
+fn test_thread_release_then_anything() {
+    test_group("any call works after patra_thread_release (1.17.4)");
+    var db = _tr_open();
+    var st = patra_prepare(db, "INSERT INTO inflight (id, s) VALUES (?, 'p')");
+    fl_poison_reset();
+    fl_poison_enable();
+    _tr_mix(db);
+    assert_eq(patra_thread_release(), PATRA_OK, "release");
+    assert_eq(thread_local_get(TLS_SLAB_STACK), 0, "no slab");
+    assert_eq(thread_local_get(TLS_PR), 0, "no parse buffer");
+    assert_eq(thread_local_get(TLS_TOKS), 0, "no token array");
+    assert_eq(patra_thread_release(), PATRA_OK, "a second release does nothing");
+
+    patra_bind_int(st, 0, 1);
+    assert_eq(patra_exec_prepared(db, st), PATRA_OK, "a statement prepared before the release");
+    patra_thread_release();
+    var types[16];
+    var ivals[16];
+    var sptrs[16];
+    var slens[16];
+    store64(&types, COL_INT); store64(&types + 8, COL_STR);
+    store64(&ivals, 2); store64(&ivals + 8, 0);
+    store64(&sptrs, 0); store64(&sptrs + 8, "row");
+    store64(&slens, 0); store64(&slens + 8, 3);
+    assert_eq(patra_insert_row(db, "inflight", 8, 2, &types, &ivals, &sptrs, &slens, 0, 0), PATRA_OK, "patra_insert_row");
+    patra_thread_release();
+    assert_eq(patra_begin(db), PATRA_OK, "BEGIN");
+    assert_eq(patra_exec(db, "INSERT INTO inflight (id, s) VALUES (3, 't')"), PATRA_OK, "INSERT in it");
+    patra_thread_release();
+    assert_eq(patra_exec(db, "INSERT INTO inflight (id, s) VALUES (4, 't')"), PATRA_OK, "and after a release in it");
+    patra_thread_release();
+    assert_eq(patra_commit(db), PATRA_OK, "COMMIT");
+    patra_begin(db);
+    patra_exec(db, "DELETE FROM inflight");
+    patra_thread_release();
+    assert_eq(patra_rollback(db), PATRA_OK, "ROLLBACK of a DELETE, released before it");
+    var rs = patra_query(db, "SELECT id FROM inflight ORDER BY id");
+    patra_thread_release();
+    assert_eq(patra_result_count(rs), 4, "a result set outlives the release: 4 rows");
+    assert_eq(patra_result_get_int(rs, 3, 0), 4, "and its values");
+    patra_result_free(rs);
+    patra_finalize(st);
+    patra_thread_release();
+    assert_eq(patra_close(db), PATRA_OK, "close");
+    patra_thread_release();
+    db = patra_open(_trpath);
+    assert(db != 0, "open");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM inflight"), 4, "4 rows on disk");
+    patra_close(db);
+    fl_poison_disable();
+    assert_eq(fl_poison_violations(), 0, "nothing wrote to memory given back");
+    xunlink(_trpath);
+    return 0;
+}
+
+# What a pool keeps is bounded by its threads, not by how much they run: each
+# thread's slab holds the most pages one statement had out at once. agnostic
+# 0.4.6 read its resident set as growing by a different amount each run and
+# suspected this; it was the kernel's 2 MiB pages
+# (docs/development/issues/archive/2026-12-21-agnostic-resident-growth-varies-under-1.17.3.md).
+fn test_pool_retention_bounded() {
+    test_group("what a pool of threads keeps does not grow with its work (1.17.4)");
+    var db = _tr_open();
+    _tr_mtx = mutex_new();
+    _tr_bad = 0;
+    _tr_max = 0;
+    fl_poison_enable();
+    _tr_mix(db);
+    var b0 = fl_live_count();
+    var u0 = alloc_used();
+    for (var i = 1; i < 400; i = i + 1) { _tr_bad = _tr_bad + _tr_mix(db); }
+    var grew = fl_live_count() - b0;
+    var bump = alloc_used() - u0;
+    var ts: i64[4];
+    for (var k = 0; k < 4; k = k + 1) { store64(&ts + k * 8, thread_create(&_tr_pool, db)); }
+    for (var j = 0; j < 4; j = j + 1) { thread_join(load64(&ts + j * 8)); }
+    fl_poison_disable();
+    assert_eq(bump, 0, "2,000 statements more keep nothing on the bump heap");
+    assert(grew <= 4, "and at most the pages a deeper index has out at once");
+    assert(_tr_max > 0, "a pool thread's slab is used");
+    assert(_tr_max <= 10, "and holds at most 10 pages after the whole mix");
+    assert_eq(_tr_bad, 0, "every statement answered right");
+    patra_close(db);
+    xunlink(_trpath);
+    return 0;
+}
+
 fn main() {
     alloc_init();
     fl_init();
@@ -13046,6 +13267,10 @@ fn main() {
     test_alter_is_all_or_nothing();
     test_statements_report_failed_reads();
     test_open_creates_once();
+    # 1.17.4
+    test_thread_release_keeps_nothing();
+    test_thread_release_then_anything();
+    test_pool_retention_bounded();
     # v1.11.0 thread-safety (P1)
     test_concurrency();
     test_read_concurrency();

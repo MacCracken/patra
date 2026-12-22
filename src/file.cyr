@@ -746,11 +746,12 @@ fn _pt_free(p): i64 {
 # reader threads sharing one would lose updates (hand out the same buffer or
 # leak one). Each thread keeps its OWN slab in TLS (lib/thread_local.cyr) —
 # slot 3 = stack array ptr, slot 4 = top index (slots 0-2 are the SQL parse
-# scratch, sql.cyr). The backing array is alloc()'d (thread-safe bump) lazily
-# per thread; the buffers it caches come from fl_alloc on overflow, still
-# serialized by _patra_lock until the read lock is dropped (S5) behind the
-# allocator mutex (S3). Note: each worker thread retains up to PG_SLAB_MAX
-# 4KB buffers, so a large reader pool multiplies retained slab memory.
+# scratch, sql.cyr). The backing array and the buffers it caches come from
+# _pt_alloc, lazily per thread. Note: each worker thread retains up to
+# PG_SLAB_MAX 4KB buffers, so a large reader pool multiplies retained slab
+# memory — and a thread that ends without patra_thread_release (lib.cyr) leaves
+# its share allocated with nothing pointing at it. 1.17.4: the array was
+# alloc()'d, from the bump heap, which has no free.
 enum SlabConst { PG_SLAB_MAX = 32; }
 
 # v6.4.65: patra's five thread-local slots are now claimed from cyrius's slot
@@ -808,8 +809,24 @@ fn _patra_tls_ensure(): i64 {
 fn _pg_slab_init(): i64 {
     _patra_tls_ensure();
     if (thread_local_get(TLS_SLAB_STACK) == 0) {
-        thread_local_set(TLS_SLAB_STACK, alloc(PG_SLAB_MAX * 8));
+        thread_local_set(TLS_SLAB_STACK, _pt_alloc(PG_SLAB_MAX * 8));
     }
+    return 0;
+}
+
+# Give the calling thread's page slab back: every buffer in it, then the array
+# (1.17.4, for patra_thread_release). Both slots are cleared, so the next
+# pg_alloc / pg_free on this thread sets a slab up again. Only free buffers are
+# in the slab; one a caller still holds is not touched. The slot indices must
+# exist (_patra_tls_ready).
+fn _pg_slab_release(): i64 {
+    var arr = thread_local_get(TLS_SLAB_STACK);
+    if (arr == 0) { return 0; }
+    var top = thread_local_get(TLS_SLAB_TOP);
+    thread_local_set(TLS_SLAB_STACK, 0);
+    thread_local_set(TLS_SLAB_TOP, 0);
+    for (var i = 0; i < top; i = i + 1) { _pt_free(load64(arr + i * 8)); }
+    _pt_free(arr);
     return 0;
 }
 

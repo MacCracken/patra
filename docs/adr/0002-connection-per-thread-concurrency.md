@@ -79,6 +79,9 @@ concurrent reads.
 - **Negative** — each worker thread retains its own page slab (up to
   `PG_SLAB_MAX` 4KB buffers) and parse buffers, so a large reader pool
   multiplies retained memory.
+  - **Update (v1.17.4):** and kept it after it ended. A thread that ends calls
+    `patra_thread_release()` last, which gives both back
+    ([architecture note 001](../architecture/001-thread-local-scratch.md)).
 - **Neutral** — Patra has no threads on macOS (`lib/thread.cyr` is clone-only),
   so TLS isolation is load-bearing only on Linux/aarch64, where it works. The
   single-threaded path keeps the no-op lock contract (`_patra_mtx` /

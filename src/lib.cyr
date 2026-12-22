@@ -231,6 +231,26 @@ fn patra_init(): i64 {
     return PATRA_OK;
 }
 
+# Public: give back the memory patra keeps for the CALLING thread — its page
+# slab and its SQL parse scratch, about 37 KB after one INSERT (1.17.4). A
+# thread that called patra calls this last, before it ends: the stdlib runs
+# nothing at a thread's end, so what is not given back here stays allocated for
+# the life of the process. A fixed pool of threads does not need it.
+#
+# Always PATRA_OK. It frees nothing a caller holds — handles, prepared
+# statements, result sets and an open transaction all stay usable, from this
+# thread too: its next statement allocates the scratch again. A second call, or
+# one on a thread that never called patra, does nothing. Like every patra call
+# it needs the thread's TLS block (a foreign thread's own thread_local_init());
+# before anything in the process has claimed patra's slots it does not look.
+# (issue 2026-12-21, from agnostic 0.4.6)
+fn patra_thread_release(): i64 {
+    if (_patra_tls_ready == 0) { return PATRA_OK; }
+    _pg_slab_release();
+    _sql_release();
+    return PATRA_OK;
+}
+
 # ── Open / Close ────────────────────
 
 # Replay an orphaned WAL, if there is one (1.16.0). Shared by patra_open and

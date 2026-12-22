@@ -246,6 +246,22 @@ fn _sql_init(): i64 {
     return 0;
 }
 
+# Give the calling thread's parse scratch back (1.17.4, for
+# patra_thread_release). The slots are cleared, so _sql_ensure allocates again
+# on this thread's next statement; a parse result does not outlive its
+# statement (a prepared one keeps its own copy), so nothing points in here. The
+# slot indices must exist (_patra_tls_ready).
+fn _sql_release(): i64 {
+    var pr = thread_local_get(TLS_PR);
+    var toks = thread_local_get(TLS_TOKS);
+    thread_local_set(TLS_PR, 0);
+    thread_local_set(TLS_TOKS, 0);
+    thread_local_set(TLS_NTOKS, 0);
+    if (pr != 0) { _pt_free(pr); }
+    if (toks != 0) { _pt_free(toks); }
+    return 0;
+}
+
 # ── Token access ────────────────────
 
 fn _tok_set(i, typ, ptr, len): i64 {

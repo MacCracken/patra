@@ -124,7 +124,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.17.3"
+tag = "1.17.4"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",
@@ -185,6 +185,14 @@ handles and processes, and the OS page cache serves shared pages from RAM.
 (it installs that thread's TLS block); worker threads spawned via the cyrius
 `thread` module inherit one automatically, but a foreign (non-cyrius) thread must
 call `thread_local_init()` once before its first patra call.
+
+**Threads that come and go (1.17.4)**: patra keeps a page slab and a parse scratch for
+each thread that has called it, about 37 KB after one `INSERT`, and nothing runs at a
+thread's end to free them. A thread that will end calls `patra_thread_release()` last;
+without it that memory stays allocated for the life of the process. It returns
+`PATRA_OK`, does nothing on a thread that has nothing, and leaves handles, prepared
+statements, result sets and an open transaction usable, from that thread too: its next
+statement sets the scratch up again. A fixed pool of threads does not need it.
 
 > ⚠ **Corrected in 1.14.0.** The feature list above used to say "a shared
 > handle is also safe across threads (since 1.11.0)", which contradicted this

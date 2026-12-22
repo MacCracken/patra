@@ -84,6 +84,27 @@ v1.16.2 a refusal of either is handled: `_sql_ensure` returns
 set `TLS_PR` still means both exist), and `pg_free` hands a buffer to the
 allocator when the thread has no slab stack.
 
+## Nothing gives it back at a thread's end (v1.17.4)
+
+The stdlib runs nothing when a thread exits, so when its TLS block goes the
+buffers its slots named stay allocated with nothing pointing at them: about
+37 KB for each thread that ran one statement (agnostic 0.4.6). A thread that
+ends calls `patra_thread_release()` (`src/lib.cyr`) last. It frees the slab's
+buffers, the slab's array, the token array and the parse buffer, and zeroes the
+five slots, which puts the thread back where a fresh one starts: "not yet". Two
+things follow for anything added here.
+
+- **A new slot that names memory is freed there too**, and by `_pt_free`, so it
+  comes from `_pt_alloc`. The slab's array was `alloc()`'d until v1.17.4, from
+  the bump heap, which has no free.
+- **No statement may keep a pointer into the scratch or the slab past its end**:
+  the caller can release between any two calls, inside a transaction too. A
+  prepared statement, a result set and a handle own their memory already.
+
+`_patra_tls_ready` is tested first, because before any slot is claimed the
+process may have no TLS block to read. `test_thread_release_keeps_nothing` and
+`test_thread_release_then_anything` (`tests/tcyr/patra.tcyr`) check all of it.
+
 ## Platform note
 
 On macOS / AGNOS the stdlib degrades `thread_local` to a **process-global**
