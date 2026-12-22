@@ -6339,6 +6339,82 @@ fn _row_ref_len_set(fd, hdr, tidx, ridx, rsz, off, len) {
     return r;
 }
 
+# A length and a page count, both the file's own words: the count bounded the
+# length, so the file chose how much memory a SELECT took.
+fn test_crafted_length_is_bounded_by_the_file() {
+    test_group("a value's length is held to the pages the file has (1.17.5)");
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT, b TEXT)");
+    var big = fl_alloc(8200);
+    memset(big, 65, 8144);
+    var st = patra_prepare(db, "INSERT INTO t VALUES (?, ?)");
+    patra_bind_int(st, 0, 1);
+    patra_bind_text(st, 1, big, 8144);                  # two full pages
+    assert_eq(patra_exec_prepared(db, st), PATRA_OK, "a value of two full pages");
+    patra_bind_int(st, 0, 2);
+    assert_eq(patra_exec_prepared(db, st), PATRA_OK, "and another");
+    patra_finalize(st);
+    patra_exec(db, "INSERT INTO t VALUES (3, 'short')");
+
+    # Row 1's first page names itself: two pages' worth, the first of them twice.
+    var fd = _db_fd(db);
+    var hdr = _db_hdr(db);
+    var rsz = COL_INT_SZ + COL_BYTES_SZ;
+    var head = _row_chain_head(fd, hdr, 0, 0, rsz, COL_INT_SZ);
+    _poke(db, head, BY_NEXT, head);
+    var out = fl_alloc(8200);
+    var rs = patra_query(db, "SELECT b FROM t WHERE id = 1");
+    assert_eq(patra_result_get_text_len(rs, 0, 0), 8144, "premise: a length the file has room for");
+    assert_eq(patra_result_read_text(db, rs, 0, 0, out), PATRA_ERR_PAGE, "a chain that comes back on itself is refused (PATRA_OK, one page twice)");
+    patra_result_free(rs);
+
+    # A file with more in it than its header counts: the header bounds it.
+    xlseek(fd, 0, 2);
+    sys_write(fd, big, PAGE_SIZE);
+    sys_write(fd, big, PAGE_SIZE);
+    _row_ref_len_set(fd, hdr, 0, 0, rsz, COL_INT_SZ, load64(hdr + HDR_PGCOUNT) * BY_DATA_MAX + 1);
+    rs = patra_query(db, "SELECT b FROM t WHERE id = 1");
+    assert_eq(patra_result_get_text_len(rs, 0, 0), 0 - 1, "a length past the pages counted");
+    patra_result_free(rs);
+
+    # The header claims 2^40 pages, and row 1 a length they would hold.
+    var want = 8000 * BY_DATA_MAX;
+    assert_eq(_row_ref_len_set(fd, hdr, 0, 0, rsz, COL_INT_SZ, want), PATRA_OK, "a length of 32 MB");
+    store64(hdr + HDR_PGCOUNT, 1 << 40);
+    patra_hdr_write(fd, hdr);
+    patra_close(db);
+    db = patra_open(_tpath);
+    assert(db != 0, "a file whose header claims 2^40 pages");
+    rs = patra_query(db, "SELECT b FROM t");
+    assert_eq(patra_result_count(rs), 3, "is read");
+    var tl = patra_result_get_text_len(rs, 0, 0);
+    assert_eq(tl, 0 - 1, "the length is none this file can hold (32 MB, read and returned)");
+    if (tl < 0) { assert_eq(patra_result_read_text(db, rs, 0, 0, out), PATRA_ERR_PAGE, "and the value is refused"); }
+    memset(out, 0, 8200);
+    assert_eq(patra_result_read_text(db, rs, 1, 0, out), PATRA_OK, "the value beside it reads");
+    assert_eq(memeq(out, big, 8144), 1, "whole");
+    assert_eq(patra_result_get_text_len(rs, 2, 0), 5, "and the short one");
+    patra_result_free(rs);
+
+    # The last page the file has, to the byte.
+    hdr = _db_hdr(db);
+    fd = _db_fd(db);
+    var room = (xlseek(fd, 0, 2) / PAGE_SIZE - 1) * BY_DATA_MAX;
+    _row_ref_len_set(fd, hdr, 0, 0, rsz, COL_INT_SZ, room);
+    rs = patra_query(db, "SELECT b FROM t WHERE id = 1");
+    assert_eq(patra_result_get_text_len(rs, 0, 0), room, "a length that fills the file is one");
+    patra_result_free(rs);
+    _row_ref_len_set(fd, hdr, 0, 0, rsz, COL_INT_SZ, room + 1);
+    rs = patra_query(db, "SELECT b FROM t WHERE id = 1");
+    assert_eq(patra_result_get_text_len(rs, 0, 0), 0 - 1, "and a byte more is not");
+    patra_result_free(rs);
+    fl_free(out);
+    fl_free(big);
+    patra_close(db);
+    cleanup();
+}
+
 fn test_oversized_ref_read_refused() {
     test_group("a BYTES / TEXT ref longer than the file reads as PATRA_ERR_PAGE (1.16.5)");
     cleanup();
@@ -13841,6 +13917,7 @@ fn main() {
     test_freed_page_follows_a_free_one();
     test_waiting_writer_holds_nobody_up();
     test_pcache_sees_a_killed_writer();
+    test_crafted_length_is_bounded_by_the_file();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

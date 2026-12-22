@@ -10,6 +10,15 @@ fn page_offset(num): i64 {
     return PAGE_SIZE + num * PAGE_SIZE;
 }
 
+# The pages there can be data in: HDR_PGCOUNT, or what the file has room for when
+# its header claims more (1.17.5). Page n is at (n + 1) * PAGE_SIZE.
+fn _file_pages(fd, hdr): i64 {
+    var n = xlseek(fd, 0, 2) / PAGE_SIZE - 1;
+    if (load64(hdr + HDR_PGCOUNT) < n) { n = load64(hdr + HDR_PGCOUNT); }
+    if (n < 0) { return 0; }
+    return n;
+}
+
 # Read a page from file into buffer. P2: consult the shared page cache first
 # (pcache.cyr); on a miss, do the lseek+read and populate the cache. Coherence
 # is upheld by page_write evicting on every change (same-process) and the

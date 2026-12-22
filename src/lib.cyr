@@ -2722,6 +2722,7 @@ fn _rs_materialize(fd, hdr, rs): i64 {
     # value it had never read. Every cell after it is cleared too, so
     # patra_result_free frees only payloads, never a page number.
     var mfail = 0;
+    var fpages = 0 - 1;              # pages the file has, once it is asked
     var ncols = load64(rs + RS_NCOLS);
     var nrows = load64(rs + RS_NROWS);
     var types = load64(rs + RS_TYPES);
@@ -2741,7 +2742,15 @@ fn _rs_materialize(fd, hdr, rs): i64 {
                 # cannot legitimately hold more than every page in the file, so
                 # bound it there and fall through to the existing
                 # unreadable-chain path, which the caller already handles.
-                var maxlen = load64(hdr + HDR_PGCOUNT) * BY_DATA_MAX;
+                # 1.17.5: the pages the file HAS. The bound was HDR_PGCOUNT,
+                # which the same file supplies: 24 KB with a page count of 2^40
+                # and a chain page linked to itself were read into 2 GB. A value
+                # of one page needs no asking.
+                var maxlen = BY_DATA_MAX;
+                if (len > maxlen) {
+                    if (fpages < 0) { fpages = _file_pages(fd, hdr); }
+                    maxlen = fpages * BY_DATA_MAX;
+                }
                 if (len < 0 || len > maxlen) {
                     # 1.16.5: BR_LEN = -1, no valid length (a caller sizes its
                     # buffer from the getter), beside the null BR_PAGE the

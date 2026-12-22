@@ -104,13 +104,21 @@ fn _bytes_read_chain(fd, hdr, first_page, len, out): i64 {
     # Two independent guards: a zero-length non-terminal chunk is meaningless
     # and is refused outright, and the hop count cannot exceed the number of
     # pages in the file, since a legitimate chain visits each at most once.
+    #
+    # 1.17.5: and no page comes twice. A chain that led back to a page it had
+    # passed read as PATRA_OK when its pages, repeated, filled the ref's length
+    # exactly. `mark` is a page passed, moved up each time the hops double, so a
+    # cycle meets it within about three times its length.
     var hops = 0;
     var maxhops = load64(hdr + HDR_PGCOUNT);
     if (maxhops < 1) { maxhops = 1; }
+    var mark = 0;
+    var next_mark = 1;
 
     while (cur != 0) {
         hops = hops + 1;
-        if (hops > maxhops) { pg_free(buf); return PATRA_ERR_PAGE; }
+        if (hops > maxhops || cur == mark) { pg_free(buf); return PATRA_ERR_PAGE; }
+        if (hops == next_mark) { mark = cur; next_mark = hops * 2; }
         # 1.17.1: a page that could not be read fails the query (PATRA_ERR_IO,
         # _rs_materialize), where a chain that is malformed fails the one cell.
         var rr = page_read_checked(fd, hdr, cur, buf);
