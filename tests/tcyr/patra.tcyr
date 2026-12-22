@@ -11998,6 +11998,78 @@ fn test_dml_checks_the_rows_it_plans_on() {
     return 0;
 }
 
+# The pages on the on-disk free list, or -1 when one is there twice or is in use.
+fn _fl_once(db): i64 {
+    if (_sw_freelist_ok(db) == 0) { return 0 - 1; }
+    return _fl_disk_count(db);
+}
+
+# A statement killed after it took a page off the free list and wrote it leaves a
+# header whose list starts with a page in use. Freeing another page linked to
+# it, and freeing that one in turn closed a cycle.
+fn test_freed_page_follows_a_free_one() {
+    test_group("a freed page is linked to a free page only (1.17.5)");
+    #ifdef CYRIUS_TARGET_LINUX
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT, b TEXT, s STR)");
+    var q[96];
+    for (var i = 1; i < 41; i = i + 1) {
+        _mk(&q, "INSERT INTO t VALUES (", i, ", 'a value', 'x')");
+        patra_exec(db, &q);
+    }
+    patra_exec(db, "DELETE FROM t WHERE id = 1");
+    assert_eq(_fl_once(db), 1, "premise: one free page, a deleted value's");
+    assert_eq(_kl("UPDATE t SET b = 'another' WHERE id = 2", 2), 1, "premise: killed once the row names its new value");
+    assert_eq(_fl_once(db), 0 - 1, "premise: the free list starts with that value's page");
+    patra_exec(db, "DELETE FROM t WHERE id = 3");
+    assert_eq(_fl_once(db), 1, "a page freed next ends the list (it went on to the page in use)");
+    patra_exec(db, "DELETE FROM t WHERE id = 2");
+    assert_eq(_fl_once(db), 2, "and so the page in use can be freed (a cycle)");
+    assert_eq(_idx_count(db, "SELECT id FROM t"), 37, "premise: 37 rows");
+    assert_eq(patra_exec(db, "ALTER TABLE t ADD COLUMN z INT"), PATRA_OK, "an ALTER, which takes pages before it writes them");
+    assert_eq(_idx_count(db, "SELECT id FROM t"), 37, "keeps every row (the table was lost, PATRA_OK)");
+    assert_eq(_idx_vs_rows(db, "t"), 1, "and its index");
+    assert_eq(_fl_once(db), 5, "and frees the old one's: three of rows, the index, the schema");
+    # The first page is read once for a statement, not for each page it frees.
+    _rd_on(db);
+    patra_exec(db, "DELETE FROM t");
+    assert(_rd_off() < 100, "a DELETE that frees 39 pages checks the list once (81 reads; 119 for each)");
+    patra_close(db);
+
+    # A page that is the first of the list already stays where it is.
+    cleanup();
+    db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE t (id INT)");
+    var fd = _db_fd(db);
+    var hdr = _db_hdr(db);
+    var a = page_alloc(fd, hdr);
+    var b = page_alloc(fd, hdr);
+    page_free(fd, hdr, b);
+    page_free(fd, hdr, a);
+    assert_eq(page_free(fd, hdr, a), PATRA_OK, "a page freed twice");
+    assert_eq(page_alloc(fd, hdr), a, "is handed out once");
+    assert_eq(page_alloc(fd, hdr), b, "and the list goes on (it was a link to itself)");
+
+    # A list whose first page cannot be read is kept, and the page is not freed.
+    page_free(fd, hdr, b);
+    patra_hdr_write_nosync(fd, hdr);
+    patra_exec(db, "DELETE FROM t WHERE id = 5");        # a new statement: nothing is known of it
+    _pt_read_fail_fd = fd;
+    _pt_read_fail_pages = 1;
+    _pt_read_fail_skip = 0;
+    _pt_read_fail_once = 1;
+    _pt_read_fail_on = 1;
+    assert_eq(page_free(fd, hdr, a), PATRA_ERR_IO, "a page freed over a list that cannot be read");
+    _rd_off();
+    _pt_read_fail_once = 0;
+    assert_eq(load64(hdr + HDR_FREEHEAD), b, "leaves the list alone");
+    patra_close(db);
+    cleanup();
+    #endif
+    return 0;
+}
+
 var _tpath_b = _scr("/tmp/patra_test_b.patra");
 
 fn test_pcache_generation_per_database() {
@@ -13468,6 +13540,7 @@ fn main() {
     # 1.17.5
     test_index_never_holds_too_few();
     test_dml_checks_the_rows_it_plans_on();
+    test_freed_page_follows_a_free_one();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

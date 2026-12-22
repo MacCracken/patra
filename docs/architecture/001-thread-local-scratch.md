@@ -31,12 +31,14 @@ the authoritative map:
 | 6 | `src/btree.cyr` (`TLS_BTERR`) | the last B-tree mutation could not apply (**v1.16.2**) |
 | 7 | `src/table.cyr` (`TLS_AFFECTED`) | rows matched by the last UPDATE / DELETE (**v1.16.2**) |
 | 8 | `src/file.cyr` (`TLS_WFAIL`) | the running statement's first failed page write (**v1.17.0**) |
+| 9 | `src/file.cyr` (`TLS_FREED`) | the page the running statement freed last (**v1.17.5**) |
 
 Accessors: `_stoks()` / `_spr()` / `_sntoks()` read the first three,
 `_set_sntoks()` writes the third; `_lexerr()` / `_set_lexerr()` the fourth
 (lexer error 2 means the parse scratch could not be allocated, v1.16.2). The
 slab uses the next two directly. `_bt_err_get` / `_bt_err_set`,
-`_tbl_rows_affected_get` / `_set` and `_pt_wfail_get` / `_set` the last three.
+`_tbl_rows_affected_get` / `_set`, `_pt_wfail_get` / `_set` and
+`_pt_freed_get` / `_set` the rest, one each.
 (A slot for the row `tbl_insert` stored last went at v1.17.1: the function that
 stores the row now indexes it.)
 

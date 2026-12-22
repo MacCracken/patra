@@ -2265,6 +2265,7 @@ fn _stmt_tx_mark(db): i64 {
     # never ran patra_init, whose patra_open returned this 0) the store faults.
     if (db == 0) { return 0 - 1; }
     _pt_wfail_set(0);
+    _pt_freed_set(0);
     if (load64(db + DB_TX) == 0) { return 0 - 1; }
     return wal_writes(_db_fd(db));
 }

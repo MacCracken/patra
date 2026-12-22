@@ -183,13 +183,42 @@ fn page_free(fd, hdr, num): i64 {
     return r;
 }
 
+# The page the running statement freed last, or 0: a free page for certain, with
+# no need to read it. _stmt_tx_mark (lib.cyr) clears it as a statement starts.
+fn _pt_freed_get(): i64 {
+    if (TLS_FREED < 0) { _patra_tls_ensure(); }
+    return thread_local_get(TLS_FREED);
+}
+
+fn _pt_freed_set(num): i64 {
+    if (TLS_FREED < 0) { _patra_tls_ensure(); }
+    thread_local_set(TLS_FREED, num);
+    return 0;
+}
+
 # page_free with the caller's PAGE_SIZE scratch buffer (1.16.2), which it
 # overwrites: for a failure path that must give pages back when no allocation
 # can be had (_bytes_write_chain's cleanup).
+#
+# ⚠ The page the list starts with is read before anything is linked to it
+# (1.17.5). An autocommit statement killed after it took that page and wrote it
+# never got to the header, which goes on naming a page in use. Linked to, it was
+# the end of the list until it was freed in its turn: then it led back to itself,
+# and a statement that takes several pages before it writes them was given one of
+# them twice — ALTER TABLE answered PATRA_OK over a table it had lost. Such a
+# list ends here instead, as page_alloc ends it, and what was past it leaks.
 fn page_free_buf(fd, hdr, num, buf): i64 {
+    var fh = load64(hdr + HDR_FREEHEAD);
+    if (fh != 0 && fh != _pt_freed_get()) {
+        var hr = page_read_checked(fd, hdr, fh, buf);
+        if (hr == PATRA_ERR_IO) { return hr; }       # nothing is known of it: this page leaks
+        if (hr != PATRA_OK) { fh = 0; }
+        elif (load64(buf + FP_TYPE) != PAGE_FREE) { fh = 0; }
+    }
+    if (fh == num) { return PATRA_OK; }              # it is free, and first
     _pt_zero(buf, PAGE_SIZE);
     store64(buf + FP_TYPE, PAGE_FREE);
-    store64(buf + FP_NEXT, load64(hdr + HDR_FREEHEAD));
+    store64(buf + FP_NEXT, fh);
     # 1.14.0: honour page_write. Its return was discarded, so when the write
     # failed — page_write refuses to touch a page whose WAL before-image is not
     # durable — the page still went onto the free list while its on-disk
@@ -200,6 +229,7 @@ fn page_free_buf(fd, hdr, num, buf): i64 {
     var w = page_write(fd, num, buf);
     if (w != PATRA_OK) { return w; }
     store64(hdr + HDR_FREEHEAD, num);
+    _pt_freed_set(num);
     return PATRA_OK;
 }
 

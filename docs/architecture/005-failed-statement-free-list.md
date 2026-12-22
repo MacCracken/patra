@@ -156,6 +156,26 @@ the on-disk page count is harmless", above, held for a *failed* statement; for a
 *killed* one the page was linked and uncounted, and the next statement was given
 it. Now a kill leaks it.
 
+## 1.17.5: the list a killed statement leaves
+
+A statement that fails keeps the list well-formed; one that is **killed** cannot.
+It takes the first page off the list, writes it, and never gets to the header,
+which on disk goes on naming that page — in use by now, if the statement also
+wrote what names it. `page_alloc` has checked the page it takes since 1.16.2, and
+gives such a list up. `page_free` linked the page it freed to it all the same,
+which was harmless until the page in use was freed too: it was linked to a page
+that led back to it. The list was then a cycle, `page_alloc` found free pages all
+the way round, and a statement that takes several before it writes them (ALTER,
+CREATE TABLE, a B-tree split) was given one twice. ALTER answered `PATRA_OK` over a
+table it had lost.
+
+`page_free_buf` now reads the page the list starts with, and ends the list there
+when it is not free. Only the start can be wrong: pages are taken from it in order,
+and a page is written before anything names it, so one in use further down has one
+in use in front of it. Within a statement the pages it freed itself need no
+reading: the last one is kept per thread (`TLS_FREED`, cleared by `_stmt_tx_mark`),
+so a statement that frees a thousand pages reads one more than it did.
+
 A failed **read** is reported like a failed write (note 006):
 `test_statements_report_failed_reads`, the third sweep. The fourth,
 `test_killed_autocommit_statements`, ends the process before each page write.
