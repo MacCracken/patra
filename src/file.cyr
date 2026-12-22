@@ -785,6 +785,9 @@ var TLS_WFAIL = 0 - 1;
 # 1.17.5: the page the running statement freed last, or 0 (page.cyr
 # page_free_buf). Per thread, for the same reason.  #skip-lint
 var TLS_FREED = 0 - 1;
+# 1.17.5: the generation the running autocommit statement has yet to put in the
+# file, or 0 (page.cyr _pt_gen_out).  #skip-lint
+var TLS_GENOUT = 0 - 1;
 
 fn _patra_tls_ensure(): i64 {
     if (_patra_tls_ready == 1) { return 0; }
@@ -802,6 +805,8 @@ fn _patra_tls_ensure(): i64 {
         TLS_WFAIL = thread_local_alloc();
         # 1.17.5: the page it freed last (page.cyr).
         TLS_FREED = thread_local_alloc();
+        # 1.17.5: the generation it has not written yet (page.cyr).
+        TLS_GENOUT = thread_local_alloc();
         # 1.17.1: ordered after the slot numbers it publishes, for a loser on a
         # weakly ordered core.
         atomic_fence();

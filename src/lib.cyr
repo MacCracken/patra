@@ -1969,7 +1969,13 @@ fn _tx_unlock(db, fd): i64 {
 
 # Writers. On failure the lock is released and the error returned; the caller
 # returns it as is.
-fn _db_lock_ex(db): i64 { return _db_locked_ex(db, _stmt_flock(db)); }
+fn _db_lock_ex(db): i64 {
+    var r = _db_locked_ex(db, _stmt_flock(db));
+    if (r == PATRA_OK && load64(db + DB_TX) == 0) {
+        _pt_genout_set(load64(_db_hdr(db) + HDR_COMMITGEN) + 1);      # what _db_hdr_commit will write
+    }
+    return r;
+}
 
 # Take the file lock for a write statement, which holds the statement mutex
 # (_stmt_lock) — and never wait for the one with the other held (1.17.5; see LOCK
@@ -2330,6 +2336,7 @@ fn _stmt_tx_mark(db): i64 {
 }
 
 fn _stmt_tx_check(db, mark, r): i64 {
+    if (db != 0) { _pt_genout_set(0); }          # 1.17.5: the statement is over
     if (r == PATRA_OK) {
         var wf = _pt_wfail_get();
         if (wf != 0) { r = wf; }

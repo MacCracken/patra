@@ -7301,6 +7301,79 @@ fn test_no_mutex_flock_deadlock() {
     xunlink(_dl_path);
 }
 
+# -- 1.17.5: another process's page cache, after a kill --
+#
+# A statement killed in autocommit had changed pages without moving
+# HDR_COMMITGEN, by which another process finds its cached pages out of date.
+var _tpath_pk = _scr("/tmp/patra_test_pk.patra");
+
+fn _pk_text(db): i64 {
+    var rs = patra_query(db, "SELECT id, b FROM t");
+    if (rs == 0) { return 0 - 1; }
+    var bad = 0;
+    var b[64];
+    for (var i = 0; i < patra_result_count(rs); i = i + 1) {
+        if (patra_result_read_text(db, rs, i, 1, &b) != PATRA_OK) { bad = bad + 1; }
+    }
+    patra_result_free(rs);
+    return bad;
+}
+
+fn test_pcache_sees_a_killed_writer() {
+    test_group("a statement killed in another process reaches this one's page cache (1.17.5)");
+    #ifdef CYRIUS_TARGET_LINUX
+    for (var k = 1; k < 16; k = k + 7) {
+        cleanup();
+        var db = patra_open(_tpath);
+        patra_exec(db, "CREATE TABLE t (id INT, b TEXT, s STR)");
+        var q[96];
+        for (var i = 1; i < 11; i = i + 1) {
+            _mk(&q, "INSERT INTO t VALUES (", i, ", 'a value', 'x')");
+            patra_exec(db, &q);
+        }
+        patra_cache_enable(1);
+        assert_eq(_pk_text(db), 0, "premise: ten rows, in the cache");
+        var gen = _wr_disk_gen();
+        assert_eq(_kl("DELETE FROM t WHERE id < 6", k), 1, "premise: a DELETE is killed after its data page");
+        assert_eq(_wr_disk_gen(), gen + 1, "which had moved the generation first");
+        assert_eq(_idx_count(db, "SELECT id FROM t"), 5, "this process sees the rows gone (it saw ten)");
+        assert_eq(patra_exec(db, "INSERT INTO t VALUES (50, 'new', 'x')"), PATRA_OK, "an INSERT");
+        patra_cache_enable(0);
+        assert_eq(_idx_count(db, "SELECT id FROM t"), 6, "puts none of them back (11 rows)");
+        assert_eq(_pk_text(db), 0, "and every value reads (three did not)");
+        patra_close(db);
+    }
+
+    # The number goes out for a statement that changes a page, once, and in no
+    # other database.
+    cleanup();
+    xunlink(_tpath_pk);
+    var a = patra_open(_tpath);
+    var b = patra_open(_tpath_pk);
+    patra_exec(a, "CREATE TABLE t (id INT)");
+    patra_exec(b, "CREATE TABLE t (id INT)");
+    var ga = _wr_disk_gen();
+    patra_exec(a, "DELETE FROM t WHERE id = 1");
+    assert_eq(_wr_disk_gen(), ga, "a statement that changes nothing leaves it");
+    var bfd = _db_fd(b);
+    var pb = fl_alloc(PAGE_SIZE);
+    patra_hdr_read(bfd, pb);
+    var gb = load64(pb + HDR_COMMITGEN);
+    page_read(bfd, 1, pb);
+    page_write(bfd, 1, pb);
+    patra_hdr_read(bfd, pb);
+    assert_eq(load64(pb + HDR_COMMITGEN), gb, "and nothing of it is left for another database's page");
+    patra_exec(a, "INSERT INTO t VALUES (1)");
+    assert_eq(_wr_disk_gen(), ga + 1, "one that changes some commits the number it put there");
+    fl_free(pb);
+    patra_close(a);
+    patra_close(b);
+    cleanup();
+    xunlink(_tpath_pk);
+    #endif
+    return 0;
+}
+
 # -- 1.17.5: no writer waits for a file with the statement mutex held --
 #
 # The row above covers a statement on the handle that is in the transaction. One
@@ -13767,6 +13840,7 @@ fn main() {
     test_ordered_walk_meets_equal_entries();
     test_freed_page_follows_a_free_one();
     test_waiting_writer_holds_nobody_up();
+    test_pcache_sees_a_killed_writer();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

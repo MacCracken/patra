@@ -1,7 +1,7 @@
 # 003 — Opt-in shared page cache: coherence model
 
 > v1.12.0 "P2 concurrent readers". *What can't I derive from the code alone?*
-> The shared page cache (`src/pcache.cyr`) is correct only because of five
+> The shared page cache (`src/pcache.cyr`) is correct only because of six
 > invariants wired in `page.cyr` / `lib.cyr`, not in the cache module itself —
 > plus one pre-existing TOCTOU it did not fix (closed independently in
 > v1.12.8 — see the dated update below).
@@ -16,7 +16,7 @@ concurrent readers (measured ~3× slower on tmpfs; full rationale + numbers in
 It pays off only for cold / slow-disk read-heavy work.
 
 The cache module is **mechanism only**. Coherence is the engine's job, and
-rests on five invariants:
+rests on six invariants:
 
 **(1) Invalidate-on-write (Variant I).** `page_write` calls `_pc_evict(num)`
 **before** touching disk (`src/page.cyr`), so no cached page ever
@@ -77,6 +77,20 @@ commit is **gen-VISIBLE before it is DURABLE**. Visibility is correct;
 durability is unchanged from the no-cache baseline — a crash loses unsynced
 commits *and* the in-memory cache together, so no committed-but-cached page
 ever survives a write that didn't.
+
+**(6) The generation goes out before the first page (v1.17.5).** In autocommit
+`HDR_COMMITGEN` was written with the header, a statement's last write. One killed
+before it had changed pages under a generation every other process's cache held for
+current: they went on serving the old pages, and the next one they wrote back put
+rows and chain references into the file that were gone from it. `page_write` now
+puts the generation the statement will commit into the file before its first page
+(`_pt_gen_out`; the number is kept per thread from `_db_lock_ex` to
+`_stmt_tx_check`). Nobody reads it before the statement ends or dies, because the
+statement holds `LOCK_EX` — but for `patra_open`, which reads the header unlocked
+and then only empties the cache early. It costs an `lseek` and a `write` of 8 bytes
+for a statement that changes a page, cache or no cache: the writer cannot know
+whether another process has one. A transaction needs none of it: (4b) moves the
+generation when its WAL is replayed.
 
 **The pool is published last (v1.13.11).** `_pc_alloc` builds its three tables in
 locals, under `_pc_mtx`, and assigns `_pc_keys` — the global its own guard tests —
