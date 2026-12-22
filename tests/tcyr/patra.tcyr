@@ -7536,6 +7536,21 @@ fn _lw_clean(): i64 {
     return 0;
 }
 
+# A statement on handle _lw_a2 that begins (1) inside main's transaction on it, and
+# goes for the file (3) when that is over and another handle has the lock.
+var _lw_at = 0;
+
+fn _lw_late(arg): i64 {
+    var held = _stmt_lock(_lw_a2);
+    _lw_at = 1;
+    while (_lw_at == 1) { sleep_ms(1); }
+    _lw_at = 3;
+    if (_db_lock_ex(_lw_a2) == PATRA_OK) { _tx_unlock(_lw_a2, _db_fd(_lw_a2)); }
+    _stmt_tx_check(_lw_a2, 0 - 1, PATRA_OK);
+    _stmt_unlock(_lw_a2, held);
+    return held;
+}
+
 fn test_waiting_writer_holds_nobody_up() {
     test_group("a writer waiting for one database holds up none of another (1.17.5)");
     _lw_clean();
@@ -7570,6 +7585,25 @@ fn test_waiting_writer_holds_nobody_up() {
     thread_join(th);
     assert_eq(_lw_waited, 1, "and goes on once it has it");
     assert_eq(_wr_n(a, "SELECT COUNT(*) FROM t"), 2, "both of A's rows are there");
+
+    # A statement that took no mutex, being in a transaction when it began, lets
+    # none go, and keeps none.
+    patra_begin(_lw_a2);
+    var tl = thread_create(&_lw_late, 0);
+    while (_lw_at == 0) { sleep_ms(1); }
+    patra_commit(_lw_a2);
+    patra_begin(a);
+    _patra_lock();
+    _lw_at = 2;
+    while (_lw_at == 2) { sleep_ms(1); }
+    sleep_ms(50);                           # into its wait for A
+    assert_eq(mutex_trylock(_patra_mtx), 0, "a statement begun in another thread's transaction leaves the mutex to its holder");
+    _patra_unlock();
+    patra_commit(a);
+    thread_join(tl);
+    var free = mutex_trylock(_patra_mtx);
+    assert_eq(free, 1, "and does not end with it (no autocommit write went on after)");
+    _patra_unlock();
 
     # Three threads, two of them on one handle, and another process taking A's
     # lock over and over: a statement that went ahead when another on its handle

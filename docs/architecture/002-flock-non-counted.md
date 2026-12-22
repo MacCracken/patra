@@ -115,5 +115,13 @@ autocommit write from end to end, before anything else, so one statement at a
 time has the use of a handle's lock. The order is `DB_MTX`, the file's lock, the
 statement mutex.
 
+Whether there is a mutex to let go is asked of the thread (`TLS_STMTMTX`), not of
+`DB_TX`. A caller who runs statements beside another thread's transaction on the
+same handle has to serialize them itself (the note on `_patra_mtx` in
+`src/lib.cyr`). One that does not, and whose statement begins inside the
+transaction and reaches the file after its end, has taken no mutex: letting it go
+would release another thread's, and taking it back would leave it taken, with
+every autocommit write in the process waiting for it.
+
 agnos keeps the plain wait: it runs one thread, and its `flock` does not say why a
 lock was refused, so "somebody has it" cannot be told from "no lock to be had".

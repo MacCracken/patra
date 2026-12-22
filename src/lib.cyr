@@ -1984,12 +1984,15 @@ fn _db_lock_ex(db): i64 {
 # Nothing else changes this descriptor's lock meanwhile: the statement holds its
 # handle's own mutex, DB_MTX, throughout.
 #
-# In a transaction no mutex is held, and the lock already is. agnos runs one
-# thread, and does not say why a lock was refused.
+# In a transaction no mutex is held, and the lock already is. That is asked of
+# this thread (TLS_STMTMTX) and not of DB_TX: a statement that began inside a
+# transaction another thread has on the same handle, and got here after its end,
+# would have let go of a mutex it never took, then taken it and kept it. agnos
+# runs one thread, and does not say why a lock was refused.
 fn _stmt_flock(db): i64 {
     var fd = _db_fd(db);
     #ifndef CYRIUS_TARGET_AGNOS
-    if (load64(db + DB_TX) == 0) {
+    if (thread_local_get(TLS_STMTMTX) != 0) {
         var lk = _pt_flock(fd, LOCK_EX + LOCK_NB);
         if (_pt_flock_contended(lk) == 0) { return lk; }
         _patra_unlock();
@@ -2289,17 +2292,23 @@ fn _tbl_open(fd, hdr, tname, tnlen, o_idx, o_spg, o_schema): i64 {
 # that opens a transaction on each. Do not re-apply it.
 #
 # 1 when the locks were taken, which _stmt_unlock is told; 0 in a transaction.
+# (With no handle there may be no TLS block either: _stmt_tx_mark.)
 fn _stmt_lock(db): i64 {
     if (db != 0) {
         if (load64(db + DB_TX) != 0) { return 0; }
         mutex_lock(db + DB_MTX);
     }
     _patra_lock();
+    if (db != 0) {
+        if (TLS_STMTMTX < 0) { _patra_tls_ensure(); }
+        thread_local_set(TLS_STMTMTX, 1);
+    }
     return 1;
 }
 
 fn _stmt_unlock(db, held): i64 {
     if (held == 0) { return 0; }
+    if (db != 0) { thread_local_set(TLS_STMTMTX, 0); }
     _patra_unlock();
     if (db != 0) { mutex_unlock(db + DB_MTX); }
     return 0;

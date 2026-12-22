@@ -34,6 +34,7 @@ the authoritative map:
 | 9 | `src/file.cyr` (`TLS_FREED`) | the page the running statement freed last (**v1.17.5**) |
 | 10 | `src/file.cyr` (`TLS_GENOUT`) | the generation the running statement has yet to write (**v1.17.5**) |
 | 11 | `src/file.cyr` (`TLS_HELD`) | block ptr: the free-list pages it has taken and not written (**v1.17.5**) |
+| 12 | `src/file.cyr` (`TLS_STMTMTX`) | 1 while the thread's statement holds the statement mutex (**v1.17.5**) |
 
 Accessors: `_stoks()` / `_spr()` / `_sntoks()` read the first three,
 `_set_sntoks()` writes the third; `_lexerr()` / `_set_lexerr()` the fourth
@@ -41,7 +42,8 @@ Accessors: `_stoks()` / `_spr()` / `_sntoks()` read the first three,
 slab uses the next two directly. `_bt_err_get` / `_bt_err_set`,
 `_tbl_rows_affected_get` / `_set`, `_pt_wfail_get` / `_set`,
 `_pt_freed_get` / `_set`, `_pt_genout_set` / `_pt_gen_out` and the `_held_*`
-functions the rest, one each.
+functions the next, one each; `_stmt_lock`, `_stmt_unlock` and `_stmt_flock`
+(`src/lib.cyr`) the last.
 (A slot for the row `tbl_insert` stored last went at v1.17.1: the function that
 stores the row now indexes it.)
 
