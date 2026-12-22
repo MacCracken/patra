@@ -11791,6 +11791,213 @@ fn test_killed_autocommit_statements() {
     return 0;
 }
 
+# ── 1.17.5: what an index must hold after a statement was killed ──
+
+# Run `sql` in a process of its own that ends before its (skip + 1)-th page
+# write: 1, or 0 when it finished without making that many.
+fn _kl(sql, skip): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var pid = sys_fork();
+    if (pid == 0) {
+        var c = patra_open(_tpath);
+        _pt_write_fail_fd = _db_fd(c);
+        _pt_write_fail_skip = skip;
+        _pt_write_fail_short = 0 - 1;
+        _pt_write_fail_on = 1;
+        patra_exec(c, sql);
+        sys_exit(9);
+    }
+    var st[8];
+    sys_waitpid(pid, &st, 0);
+    if (((load64(&st) >> 8) & 255) == 9) { return 0; }
+    return 1;
+    #endif
+    return 0;
+}
+
+# A table q with rows (1, 100), (7, 101) and (3, 102), and a DELETE of the first
+# killed once its data page was written: the two left have moved down a slot,
+# and their entries have not.
+fn _kl_moved(): i64 {
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_exec(db, "CREATE TABLE q (state INT, id INT)");
+    patra_exec(db, "INSERT INTO q VALUES (1, 100)");
+    patra_exec(db, "INSERT INTO q VALUES (7, 101)");
+    patra_exec(db, "INSERT INTO q VALUES (3, 102)");
+    assert_eq(_kl("DELETE FROM q WHERE id = 100", 1), 1, "premise: a DELETE is killed after its data page");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM q"), 2, "premise: its row is gone");
+    return db;
+}
+
+fn _kl_seven(db): i64 { return _idx_count(db, "SELECT id FROM q WHERE state = 7"); }
+
+# A lookup trusts an index whose entries are all different and all lead to rows
+# in its range (note 006), which is right while a key has at least as many
+# entries as rows. 1.17.1 broke the count in two places: btree_insert added
+# nothing when an equal entry was there, and a removal took every equal one.
+fn test_index_never_holds_too_few() {
+    test_group("a key keeps an entry for each of its rows after a kill (1.17.5)");
+    #ifdef CYRIUS_TARGET_LINUX
+    # The next row takes the slot the moved row's entry still names.
+    var db = _kl_moved();
+    patra_exec(db, "DELETE FROM q WHERE id = 102");
+    assert_eq(patra_exec(db, "INSERT INTO q VALUES (7, 103)"), PATRA_OK, "INSERT of the moved row's key");
+    assert_eq(_kl_seven(db), 2, "both rows are found (it was 1, for good)");
+    assert_eq(_wr_n(db, "SELECT COUNT(*) FROM q WHERE state = 7"), 2, "and counted");
+    patra_exec(db, "VACUUM q");
+    assert_eq(_kl_seven(db), 2, "after a VACUUM, too");
+    assert_eq(patra_exec(db, "DELETE FROM q WHERE id = 103"), PATRA_OK, "the new row goes");
+    assert_eq(_kl_seven(db), 1, "with one entry, not both");
+    patra_close(db);
+
+    # An UPDATE gives a row in that slot the key.
+    db = _kl_moved();
+    assert_eq(patra_exec(db, "UPDATE q SET state = 7 WHERE id = 102"), PATRA_OK, "UPDATE to the moved row's key");
+    assert_eq(_kl_seven(db), 2, "both rows are found");
+    assert_eq(patra_exec(db, "UPDATE q SET state = 8 WHERE id = 102"), PATRA_OK, "and away from it");
+    assert_eq(_kl_seven(db), 1, "with one entry");
+    patra_close(db);
+
+    # An INSERT or UPDATE that fails takes back what it made and no more.
+    for (var k = 0; k < 2; k = k + 1) {
+        db = _kl_moved();
+        patra_exec(db, "DELETE FROM q WHERE id = 102");
+        _ww_arm(_db_fd(db), k, 1);
+        assert_eq(patra_exec(db, "INSERT INTO q VALUES (7, 103)"), PATRA_ERR_IO, "an INSERT whose write fails: the index's, the row's");
+        _ww_disarm();
+        assert_eq(_kl_seven(db), 1, "leaves the other row its entry");
+        patra_close(db);
+        db = _kl_moved();
+        _ww_arm(_db_fd(db), k, 1);
+        assert_eq(patra_exec(db, "UPDATE q SET state = 7 WHERE id = 102"), PATRA_ERR_IO, "an UPDATE");
+        _ww_disarm();
+        assert_eq(_kl_seven(db), 1, "leaves it, too");
+        patra_close(db);
+    }
+
+    # INSERT OR IGNORE over a STR key: 'ab' and 'bA' have one hash, so an entry
+    # of either leads to a row that could have been the other's.
+    cleanup();
+    db = patra_open(_tpath);
+    assert_eq(_str_hash64("ab", 2), _str_hash64("bA", 2), "premise: two strings with one hash");
+    patra_exec(db, "CREATE TABLE o (s STR, id INT)");
+    patra_exec(db, "CREATE INDEX ON o (s)");
+    patra_exec(db, "INSERT INTO o VALUES ('x', 1)");
+    patra_exec(db, "INSERT INTO o VALUES ('ab', 2)");
+    assert_eq(_kl("DELETE FROM o WHERE id = 1", 1), 1, "premise: killed after its data page");
+    patra_exec(db, "INSERT INTO o VALUES ('bA', 3)");
+    assert_eq(patra_exec(db, "INSERT OR IGNORE INTO o VALUES ('ab', 4)"), PATRA_OK, "OR IGNORE of a stored value");
+    assert_eq(patra_rows_affected(db), 0, "is ignored (it was stored twice)");
+    patra_close(db);
+    cleanup();
+    #endif
+
+    # Equal entries can be in two leaves: a removal stops at the first it finds.
+    cleanup();
+    var bdb = patra_open(_tpath);
+    patra_exec(bdb, "CREATE TABLE e (id INT)");
+    var bfd = _db_fd(bdb);
+    var bh = _db_hdr(bdb);
+    var sb = fl_alloc(PAGE_SIZE);
+    var refs = fl_alloc(8 * 256);
+    _sch_page(bdb, "e", sb);
+    var root = load64(sb + SCH_IDX_ROOT);
+    var twin = _bt_mkref(9, 9);
+    btree_insert(bfd, bh, root, 5, twin);
+    for (var i = 0; i < 40; i = i + 1) { btree_insert(bfd, bh, root, 5, _bt_mkref(9, 100 + i)); }
+    btree_insert(bfd, bh, root, 5, twin);
+    for (var i = 40; i < 70; i = i + 1) { btree_insert(bfd, bh, root, 5, _bt_mkref(9, 100 + i)); }
+    page_read(bfd, root, sb);
+    assert_eq(load64(sb + BT_LEAF), 0, "premise: a key's entries fill more than one leaf");
+    assert_eq(btree_remove_ref(bfd, bh, root, 5, twin), 1, "a removal takes one entry of two");
+    var left = 0;
+    var nr = _bt_range(bfd, bh, root, 5, 5, refs, 256);
+    for (var i = 0; i < nr; i = i + 1) { if (load64(refs + i * 8) == twin) { left = left + 1; } }
+    assert_eq(left, 1, "and leaves the other, in another leaf");
+    assert_eq(btree_remove_ref(bfd, bh, root, 5, twin), 1, "which goes with the next");
+    assert_eq(btree_remove_ref(bfd, bh, root, 5, twin), 0, "and then there is none");
+    fl_free(refs);
+    fl_free(sb);
+    patra_close(bdb);
+    cleanup();
+    return 0;
+}
+
+# The page number in the first live entry under `key` of table `name`'s primary.
+fn _kl_entry_page(db, name, key): i64 {
+    var sb = fl_alloc(PAGE_SIZE);
+    var refs = fl_alloc(8 * 64);
+    _sch_page(db, name, sb);
+    var n = _bt_range(_db_fd(db), _db_hdr(db), load64(sb + SCH_IDX_ROOT), key, key, refs, 64);
+    var pg = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (pg == 0) { if (load64(refs + i * 8) != (0 - 1)) { pg = _bt_ref_pg(load64(refs + i * 8)); } }
+    }
+    fl_free(refs);
+    fl_free(sb);
+    return pg;
+}
+
+# UPDATE and DELETE went by the page an entry names, whatever slot it gave. In a
+# transaction a DELETE can move a page's rows to the page before it (_tbl_pull),
+# and an entry a killed statement left naming the wrong slot is not repointed.
+fn test_dml_checks_the_rows_it_plans_on() {
+    test_group("UPDATE / DELETE by an index check the rows, not the pages alone (1.17.5)");
+    #ifdef CYRIUS_TARGET_LINUX
+    var q[128];
+    for (var way = 0; way < 4; way = way + 1) {
+        cleanup();
+        var db = patra_open(_tpath);
+        # Five rows to a page. g is 10 x the page, but for the last row of each.
+        patra_exec(db, "CREATE TABLE p (g INT, id INT, a STR, b STR, c STR)");
+        for (var i = 0; i < 40; i = i + 1) {
+            var g = (i / 5) * 10;
+            if (i % 5 == 4) { if (i / 5 != 2) { g = 1000 + i; } }
+            var w = _mk(&q, "INSERT INTO p VALUES (", g, ", ");
+            w = w + fmt_int_buf(i, &q + w);
+            memcpy(&q + w, ", 'a', 'b', 'c')", 17);
+            patra_exec(db, &q);
+        }
+        # Row 19, the last of the fourth page, moves down; its entry stays.
+        var pg = _kl_entry_page(db, "p", 1019);
+        assert_eq(_kl("DELETE FROM p WHERE id = 15", 1), 1, "premise: killed after its data page");
+        # The third page empties and takes the fourth's rows, which is freed.
+        patra_begin(db);
+        assert_eq(patra_exec(db, "DELETE FROM p WHERE g = 20"), PATRA_OK, "a DELETE that empties a page, in a transaction");
+        assert_eq(patra_rows_affected(db), 5, "premise: all of it");
+        assert_eq(patra_commit(db), PATRA_OK, "commit");
+        assert_eq(_kl_entry_page(db, "p", 1019), pg, "premise: row 19's entry still names the freed page");
+        # The table grows, and is given that page again: with a row in the slot
+        # the entry names, and without.
+        var more = 50;
+        if (way > 1) { more = 42; }
+        for (var i = 40; i < more; i = i + 1) {
+            _mk(&q, "INSERT INTO p VALUES (2000, ", i, ", 'a', 'b', 'c')");
+            patra_exec(db, &q);
+        }
+        var b = fl_alloc(PAGE_SIZE);
+        var spg = _sch_page(db, "p", b);
+        page_read(_db_fd(db), pg, b);
+        assert_eq(_dp_owned(b, spg), 1, "premise: as one of its own");
+        fl_free(b);
+        assert_eq(_idx_count(db, "SELECT id FROM p WHERE g = 1019"), 1, "a SELECT finds row 19");
+        if (way % 2 == 0) {
+            assert_eq(patra_exec(db, "DELETE FROM p WHERE g = 1019"), PATRA_OK, "a DELETE");
+            assert_eq(patra_rows_affected(db), 1, "finds it (it answered PATRA_OK and 0 rows)");
+            assert_eq(_wr_n(db, "SELECT COUNT(*) FROM p WHERE id = 19"), 0, "and it is gone");
+        } else {
+            assert_eq(patra_exec(db, "UPDATE p SET a = 'new' WHERE g = 1019"), PATRA_OK, "an UPDATE");
+            assert_eq(patra_rows_affected(db), 1, "finds it (0 rows)");
+            assert_eq(_idx_count(db, "SELECT id FROM p WHERE a = 'new'"), 1, "and it has changed");
+        }
+        patra_close(db);
+    }
+    cleanup();
+    #endif
+    return 0;
+}
+
 var _tpath_b = _scr("/tmp/patra_test_b.patra");
 
 fn test_pcache_generation_per_database() {
@@ -13258,6 +13465,9 @@ fn main() {
     test_failed_split_loses_nothing();
     test_killed_autocommit_shares_no_page();
     test_killed_autocommit_statements();
+    # 1.17.5
+    test_index_never_holds_too_few();
+    test_dml_checks_the_rows_it_plans_on();
     test_pcache_generation_per_database();
     test_bind_and_value_limits();
     test_jsonl_fields_and_torn_lines();

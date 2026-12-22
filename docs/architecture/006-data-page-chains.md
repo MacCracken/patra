@@ -57,7 +57,8 @@ Autocommit has no undo, and a process can be killed between any two page writes.
 While `UPDATE` and `DELETE` walked the whole table that cost little: run again,
 the statement found its rows whatever the index said. They now go where an index
 sends them, so what a killed statement leaves must still lead to every row. An
-index may say too much, never too little:
+index may say too much, never too little — **a key has at least as many entries
+as the table has rows with it**:
 
 | | first | then | then |
 |---|---|---|---|
@@ -66,17 +67,31 @@ index may say too much, never too little:
 | UPDATE | the new entries | the page | the old entries out |
 | DELETE | the page without the rows | their entries out, the moved rows' over | an emptied page out of the chain, then free |
 
-A **writer** tests every row of each page an entry names, so an entry that names
-the wrong slot does no harm, and a row that has moved is on the same page as its
-entry.
+Every statement that goes by an index scans the table instead when the index
+cannot be right (`_query_ref_row`, `_plan_stale`, `_refs_dup`, `_dml_plan` in
+lib.cyr). Three signs are enough: an entry that names no row of this table, one
+whose row is outside the range asked for, and two entries that name one row. A
+range holds at least as many entries as the table has rows in it; if they are all
+different and each leads to a row in the range, they are also no more than those
+rows — they lead to every one of them, once.
 
-A **reader** goes by the slot, and scans the table instead when the index cannot
-be right (`_query_ref_row`, `_plan_stale`, `_refs_dup` in lib.cyr). Three signs
-are enough: an entry that names no row of this table, one whose row is outside
-the range asked for, and two entries that name one row. Every row has an entry
-under its key, so a range holds at least as many entries as the table has rows in
-it; if they are all different and each leads to a row in the range, they are also
-no more than those rows — they lead to every one of them, once.
+So it is the **number** of entries that must not run short, not that each names
+its own row (1.17.5). A `DELETE` killed before it repointed the rows that moved
+down leaves a row R whose only entry names the slot it was in, and the next row
+that takes that slot under R's key makes a second entry equal to the first. Both
+have to be there:
+
+- `btree_insert` adds its entry whether or not an equal one exists. From 1.17.1
+  to 1.17.4 it did not, and R was lost to every lookup, silently.
+- A removal takes out one entry of the equal ones, and a statement that failed
+  takes back only the entries it made — none in the index that refused it.
+- Two equal entries make every lookup of that key scan, which is slow and right.
+
+An `UPDATE` or `DELETE` checks the rows too, before it writes (1.17.5). It went by
+the page alone, on the argument that a row which has moved is still on the page
+its entry names. A pull (below) moves rows between pages and repoints them by the
+slots they are in, so an entry a kill had left naming another slot stayed on the
+page they came from, and the statement visited that page and missed the row.
 
 A power loss is not a kill: the kernel writes pages in any order. The page owner
 (ADR-0007) and the rule above on where a chain ends are for that, and only a

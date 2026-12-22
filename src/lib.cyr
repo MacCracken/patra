@@ -895,10 +895,12 @@ fn _row_conflict(fd, hdr, entry, schema, ncols, row, rsz): i64 {
     var owner = load64(entry + TBL_SCHEMA);
     var hit = 0;
     var stale = 0;
+    var live = 0;
     var lpg = 0 - 1;
     for (var i = 0; i < n; i = i + 1) {
         var ref = load64(refs + i * 8);
         if (hit == 0 && stale == 0 && ref != (0 - 1)) {              # -1: a tombstone
+            live = live + 1;
             var pg = _bt_ref_pg(ref);
             if (pg != lpg) {
                 var r = page_read_checked(fd, hdr, pg, buf);
@@ -916,6 +918,9 @@ fn _row_conflict(fd, hdr, entry, schema, ncols, row, rsz): i64 {
             }
         }
     }
+    # 1.17.5: two entries for one row, whose value only hashes like this one: the
+    # second stands for a row the index does not lead to (_refs_dup).
+    if (hit == 0 && stale == 0 && live > 1) { stale = _refs_dup(refs, n); }
     _pt_free(refs);
     if (hit == 0 && stale != 0) {
         var w[96];                           # DW_SZ
@@ -1134,6 +1139,15 @@ fn _ref_sort(a, n): i64 {
 # before 1.17.1 does not say whose it is, so the first write to each such table
 # goes the long way, and the pages it writes say so from then on.
 #
+# 1.17.5: and every entry must lead to a row in the range asked for, no two to
+# one (_idx_plan), as for a SELECT (_plan_stale). The page alone was taken as
+# enough: a row is on the page its entry names, in whatever slot. It need not be:
+# a DELETE in a transaction moves a page's rows to the page before it and
+# repoints their entries by the slots they are in (table.cyr _tbl_pull), so one
+# that a killed statement had left naming another slot went on naming the page
+# they came from — which was freed, and could be this table's again. An UPDATE
+# or DELETE of that key then visited it, matched nothing and answered PATRA_OK.
+#
 # A table whose rows would fit two pages is not worth the index: reading the
 # node and the page to check costs more than reading the table.
 fn _dml_plan(fd, hdr, entry, schema, ncols, rsz, out): i64 {
@@ -1143,28 +1157,34 @@ fn _dml_plan(fd, hdr, entry, schema, ncols, rsz, out): i64 {
     var refs = _pt_alloc(IDX_PLAN_MAX * 8);
     var buf = pg_alloc();
     var n = 0 - 1;
-    var pi[32];                              # PI_SZ: not used, every row is tested
+    var pi[32];                              # PI_SZ
     if (refs != 0 && buf != 0) { n = _idx_plan(fd, hdr, schema, ncols, load64(entry + TBL_NROWS), refs, &pi); }
     var np = 0;
     if (n >= 0) {
+        # In order, each page is read once. The page numbers take the refs' place
+        # in the buffer, behind the ref being looked at.
         _ref_sort(refs, n);
         var last = 0;
-        for (var i = 0; i < n; i = i + 1) {
+        var i = 0;
+        while (i < n) {
             var ref = load64(refs + i * 8);
-            if (ref != (0 - 1)) {
-                var pg = _bt_ref_pg(ref);
-                if (pg != last) {
-                    store64(refs + np * 8, pg);
-                    np = np + 1;
-                    last = pg;
-                }
+            i = i + 1;
+            if (ref == (0 - 1)) { continue; }                        # a tombstone
+            var pg = _bt_ref_pg(ref);
+            var ok = 1;
+            if (pg != last) {
+                if (page_read_checked(fd, hdr, pg, buf) != PATRA_OK) { ok = 0; }
+                elif (_dp_owned(buf, load64(entry + TBL_SCHEMA)) != 1) { ok = 0; }
+                store64(refs + np * 8, pg);
+                np = np + 1;
+                last = pg;
             }
-        }
-        for (var c = 0; c < np; c = c + 1) {
-            if (n >= 0) {
-                if (page_read_checked(fd, hdr, load64(refs + c * 8), buf) != PATRA_OK) { n = 0 - 1; }
-                elif (_dp_owned(buf, load64(entry + TBL_SCHEMA)) != 1) { n = 0 - 1; }
+            if (ok != 0) {
+                var rp = _bt_row_ptr(buf, _bt_ref_slot(ref), rsz);
+                if (rp == 0) { ok = 0; }
+                elif (where_eval(rp, schema, ncols, _spr()) == 0) { if (_plan_stale(&pi, rp) != 0) { ok = 0; } }
             }
+            if (ok == 0) { n = 0 - 1; }                              # and the loop ends
         }
     }
     pg_free(buf);
@@ -2723,11 +2743,12 @@ enum PiOff { PI_OFF = 0; PI_TYPE = 8; PI_LO = 16; PI_HI = 24; PI_SZ = 32; }
 # scans (1.17.1).
 #
 # Why this and _refs_dup are enough. An index may have entries too many, or
-# entries that name the slot their row has moved from, but every row has one
-# under its key (table.cyr, the order of a statement's writes). So a range holds
-# at least as many entries as the table has rows in it. If those entries are all
-# different and each leads to a row in the range, they are no more than those
-# rows, either: they lead to every one of them, once.
+# entries that name the slot their row has moved from, but a key has at least as
+# many as the table has rows with it (table.cyr, the order of a statement's
+# writes; btree_insert). So a range holds at least as many entries as the table
+# has rows in it. If those entries are all different and each leads to a row in
+# the range, they are no more than those rows, either: they lead to every one of
+# them, once.
 fn _plan_stale(pi, rp): i64 {
     var ty = load64(pi + PI_TYPE);
     if (ty < 0) { return 1; }

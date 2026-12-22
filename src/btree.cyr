@@ -345,18 +345,6 @@ fn _bt_reserve(fd, hdr, sx): i64 {
     return 0;
 }
 
-# Does the leaf in `buf` hold the entry (key, val)?
-fn _bt_leaf_has(buf, key, val): i64 {
-    var nk = load64(buf + BT_NKEYS);
-    var i = _bt_lower(buf, nk, key);
-    while (i < nk) {
-        if (load64(buf + BT_KEYS + i * 8) != key) { return 0; }
-        if (load64(buf + BT_VALS + i * 8) == val) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
-
 # ── Building nodes ───────────────
 
 # `buf` becomes a leaf of tree `own` with `n` entries (keys at `ks`, refs at
@@ -387,6 +375,14 @@ fn _bt_int_node(buf, own, ks, cs, n): i64 {
 
 # Insert key-value into the B-tree rooted at `root`. Returns `root`, which never
 # changes (1.17.1, _bt_split); _bt_err_get says whether the entry went in.
+#
+# ⚠ The entry is added even when the same one is there already. A key must have
+# at least as many entries as the table has rows with it (architecture note 006),
+# and one left by a killed statement can be the only one another row has: a
+# DELETE killed before it repointed a row that moved down leaves that row's entry
+# naming its old slot, which is the slot the next row takes. 1.17.1 – 1.17.4
+# added nothing then, and one entry stood for two rows: no lookup found the
+# second again. Two equal entries make the lookup scan (lib.cyr _refs_dup).
 fn btree_insert(fd, hdr, root, key, val): i64 {
     _bt_err_set(0);
     var sx[392];                     # BtSplitCtx (SX_SZ)
@@ -396,10 +392,6 @@ fn btree_insert(fd, hdr, root, key, val): i64 {
     # whatever is there.
     var leaf_pg = _bt_find_leaf(fd, hdr, root, key, &sx, buf);
     if (leaf_pg == 0) { pg_free(buf); _bt_err_set(1); return root; }
-    # 1.17.1: an entry that is there already is there once. A statement killed
-    # after its index entries and before its row (tbl_insert, tbl_update) leaves
-    # them, and the same statement run again would file the row twice.
-    if (_bt_leaf_has(buf, key, val) != 0) { pg_free(buf); return root; }
     if (load64(buf + BT_NKEYS) < BT_MAX_KEYS) {
         _bt_leaf_ins(buf, key, val);
         if (page_write(fd, leaf_pg, buf) != PATRA_OK) { _bt_err_set(1); }
@@ -638,6 +630,10 @@ fn _bt_mut_buf_free(buf, spare, depth): i64 {
 # 1.17.1: a node that cannot be read, or is not one, is a failure (_bt_err), as
 # in _bt_range: it returned as if the entry were not there, and a DELETE left a
 # live entry naming a row that had gone. `bp` is the same node budget.
+#
+# 1.17.5: a removal takes out ONE entry, though several can be equal: one row
+# went, and the others may stand for rows that did not (btree_insert). A repoint
+# changes them all, which leaves their number as it was.
 fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth, bp, own): i64 {
     var left = load64(bp);
     if (left <= 0 || depth >= BT_MAX_DEPTH) { _bt_err_set(1); return 0; }
@@ -671,6 +667,7 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth, bp, own): i64 {
             if (load64(buf + BT_VALS + i * 8) == oldref) {
                 store64(buf + BT_VALS + i * 8, newref);
                 modified = modified + 1;
+                if (newref == (0 - 1)) { i = nk; continue; }
             }
             i = i + 1;
         }
@@ -684,6 +681,7 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth, bp, own): i64 {
         # First child that can hold `key`, then onward while the separators
         # still allow it — the same rule _bt_rwalk uses with lo == hi == key.
         while (i <= nk) {
+            if (newref == (0 - 1) && load64(cp) != 0) { i = nk + 1; continue; }
             _bt_mut_walk(fd, hdr, load64(buf + BT_VALS + i * 8),
               key, oldref, newref, cp, depth + 1, bp, own);
             if (i < nk) { if (load64(buf + BT_KEYS + i * 8) > key) { i = nk; } }
@@ -694,7 +692,7 @@ fn _bt_mut_walk(fd, hdr, pg, key, oldref, newref, cp, depth, bp, own): i64 {
     return 0;
 }
 
-# Tombstone the (key, ref) entry. Lazy delete: the slot keeps its key and takes
+# Tombstone one (key, ref) entry. Lazy delete: the slot keeps its key and takes
 # the -1 sentinel as its value.
 fn btree_remove_ref(fd, hdr, root, key, ref): i64 {
     var n = 0;

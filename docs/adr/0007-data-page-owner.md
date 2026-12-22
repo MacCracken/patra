@@ -33,7 +33,8 @@ before 1.17.1, which says nothing.
 - **`UPDATE` and `DELETE` by an index** read every page the index names first
   and go ahead only if each is *yes*. Anything else and the statement scans, as
   it always did. A table written by an older patra takes the fast path once its
-  pages have been written once.
+  pages have been written once. (Since 1.17.5 each entry must also lead to a row
+  in the range asked for: architecture note 006.)
 - **`SELECT`, aggregates and `INSERT OR IGNORE`'s probe** treat a *no* as an index
   out of step with its rows: the query scans, the probe ignores the entry.
 - **A chain walk** (`_dp_step`) uses it to tell where a chain ends — architecture

@@ -74,9 +74,12 @@ fn _ix_col(schema, ncols, k): i64 {
 }
 
 # Insert the row at `ref` into every index of the table, the primary first. A
-# refusal takes back the entries this call made, the refused slot's included,
-# and returns PATRA_ERR_IO. (1.17.1: the primary too. INSERT and
-# patra_insert_row each carried a copy of its half.)
+# refusal takes back the entries this call made and returns PATRA_ERR_IO.
+# (1.17.1: the primary too. INSERT and patra_insert_row each carried a copy of
+# its half.)
+#
+# 1.17.5: not the refused slot's. It made none there, so an equal one that is
+# there is another row's (btree_insert), and taking it lost that row to lookups.
 fn _ix_insert(fd, hdr, schema, ncols, row, ref): i64 {
     var n = _ix_slots(schema);
     for (var k = 0; k < n; k = k + 1) {
@@ -84,7 +87,7 @@ fn _ix_insert(fd, hdr, schema, ncols, row, ref): i64 {
         if (c >= 0) {
             btree_insert(fd, hdr, load64(_ix_root_at(schema, k)), _idx_key_from_row(schema, ncols, c, row), ref);
             if (_bt_err_get() != 0) {
-                _ix_remove_upto(fd, hdr, schema, ncols, row, ref, k + 1);
+                _ix_remove_upto(fd, hdr, schema, ncols, row, ref, k);
                 return PATRA_ERR_IO;
             }
         }
@@ -199,8 +202,10 @@ fn _ix_build(fd, hdr, root, spg, nrows, schema, ncols, col, errp): i64 {
 #            rows' entries over.
 #
 # An entry that names the wrong slot, or a row that is not there, is harmless: a
-# writer tests every row of the page it names, and a reader that meets an entry
-# at odds with its row scans instead (lib.cyr _plan_stale). A page leaves the
+# statement that meets an entry at odds with its row reads the table instead
+# (lib.cyr _plan_stale, _refs_dup). What it relies on is the NUMBER of entries: a
+# key has at least as many as it has rows. So an entry goes in for each row, and
+# one comes out, whatever else is there (1.17.5, btree_insert). A page leaves the
 # chain empty, with no entry naming it. The other order was right while every
 # write walked the whole table: after a DELETE killed in the middle, running it
 # again did find the row. architecture note 006.
@@ -1057,9 +1062,10 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr, list, nlist): i64 {
                         }
                         # Every index whose key changed takes its new entry now,
                         # before the page is written; a refusal at any of them
-                        # takes back the new entries already made, and the row
-                        # and its chains. The old entries come out after the
-                        # page write, below.
+                        # takes back the new entries already made — none in the
+                        # index that refused (_ix_insert) — and the row and its
+                        # chains. The old entries come out after the page
+                        # write, below.
                         var ref = _bt_mkref(cur, i);
                         var rwas = orig + DP_DATA + i * row_sz;        # read only when nuk > 0
                         for (var nj = 0; nj < nuk; nj = nj + 1) {
@@ -1071,7 +1077,7 @@ fn tbl_update(fd, hdr, idx, row_sz, schema, ncols, pr, list, nlist): i64 {
                                       load64(_ix_root_at(schema, load64(&uks + nj * 8))), nkey, ref);
                                     if (_bt_err_get() != 0) {
                                         uok = 0;
-                                        _upd_entries_out(fd, hdr, schema, ncols, &uks, &ucol, nj + 1, rptr, rwas, ref);
+                                        _upd_entries_out(fd, hdr, schema, ncols, &uks, &ucol, nj, rptr, rwas, ref);
                                         _pt_copy(rptr, rwas, row_sz);
                                     }
                                 }
