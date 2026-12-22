@@ -1,0 +1,520 @@
+# fuzz_kill.fcyr — random statements, some of them in a process that dies part-way.
+#
+# tests/tcyr/patra.tcyr kills each of fifteen statements at each of its page
+# writes and looks at what is left. What it leaves can be right and still go wrong
+# under the statement AFTER it: a DELETE killed before it repointed a row that had
+# moved, then an INSERT into the slot the row's entry still named, and the row was
+# gone from every lookup (1.17.1 to 1.17.4). A free list whose first page was in
+# use took two more statements to become a cycle. So this runs sequences: INSERT,
+# UPDATE, DELETE, VACUUM, ALTER, CREATE / DROP TABLE and CREATE INDEX at random, in
+# autocommit and in transactions, a third of them in a child that ends before a
+# page write, or with a write or an allocation refused; and after every one it
+# compares what queries answer through the indexes, by lookup, range, OR list and
+# ordered walk, with the rows a plain scan reads.
+#
+# Exit 0 = all pass; else 9, after a line that says what did not agree, at which
+# step of which seed. Without fork (macOS, Windows) nothing is killed.
+
+include "src/lib.cyr"
+
+enum FkCfg { FK_STEPS = 50; FK_ROWS = 4000; }
+enum FkMode { FK_PLAIN = 0; FK_KILL = 1; FK_FAULT = 2; FK_CACHE = 3; }
+
+var _path = "fuzz_kill.patra";
+var _wal = "fuzz_kill.patra.wal";
+var _db = 0;
+var _mode = 0;
+var _seed = 0;
+var _first = 0;          # the run's seed
+var _step = 0;
+var _nextv = 1;          # v is unique: the next one
+
+# The rows, as a scan last read them.
+var _n = 0;
+var _v = 0;
+var _k = 0;
+var _j = 0;
+var _text = 0;
+var _sql = 0;
+
+fn rnd(n): i64 {
+    _seed = _seed * 6364136223846793005 + 1442695040888963407;
+    return ((_seed >> 33) & 0x3FFFFFFF) % n;
+}
+
+fn s_new(): i64 { store8(_sql, 0); return 0; }
+
+fn s_str(p): i64 {
+    memcpy(_sql + strlen(_sql), p, strlen(p) + 1);
+    return 0;
+}
+
+fn s_num(v): i64 {
+    var at = strlen(_sql);
+    store8(_sql + at + fmt_int_buf(v, _sql + at), 0);
+    return 0;
+}
+
+fn clean(): i64 {
+    xunlink(_path);
+    xunlink(_wal);
+    return 0;
+}
+
+# In memory where there is a place for it: a transaction syncs its WAL for each
+# page it changes, and what a kill leaves does not depend on a disk.
+fn place(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var d = file_open("/dev/shm", O_RDONLY | O_DIRECTORY, 0);
+    if (d < 0) { return 0; }
+    sys_close(d);
+    s_new();
+    s_str("/dev/shm/patra_fuzz_kill.");
+    s_num(sys_getpid());
+    var n = strlen(_sql);
+    _path = fl_alloc(n + 1);
+    memcpy(_path, _sql, n + 1);
+    s_str(".wal");
+    _wal = fl_alloc(n + 5);
+    memcpy(_wal, _sql, n + 5);
+    #endif
+    return 0;
+}
+
+fn fail(what): i64 {
+    print("  ", 2);
+    print(what, strlen(what));
+    print(": ", 2);
+    println(_sql);
+    print("  seed ", 7);
+    print_num(_first);
+    print(", mode ", 7);
+    print_num(_mode);
+    print(", step ", 7);
+    print_num(_step);
+    println("");
+    clean();
+    sys_exit(9);
+    return 0;
+}
+
+# Read every row with no WHERE and no ORDER BY, which goes by no index. A value's
+# text is one letter, given by its row's v.
+fn read_rows(): i64 {
+    s_new();
+    var rs = patra_query(_db, "SELECT v, k, j, b FROM t");
+    if (rs == 0) { fail("the table does not read"); }
+    _n = patra_result_count(rs);
+    for (var i = 0; i < _n; i = i + 1) {
+        var v = patra_result_get_int(rs, i, 0);
+        store64(_v + i * 8, v);
+        store64(_k + i * 8, patra_result_get_int(rs, i, 1));
+        store64(_j + i * 8, patra_result_get_int(rs, i, 2));
+        var len = patra_result_get_text_len(rs, i, 3);
+        if (len < 0 || len > 9000) { fail("a value's length"); }
+        if (patra_result_read_text(_db, rs, i, 3, _text) != PATRA_OK) { fail("a value does not read"); }
+        for (var c = 0; c < len; c = c + 97) {
+            if (load8(_text + c) != 65 + v % 26) { fail("a value of another row"); }
+        }
+    }
+    patra_result_free(rs);
+    rs = patra_query(_db, "SELECT a, b, c FROM u");
+    if (rs != 0) {
+        for (var i = 0; i < patra_result_count(rs); i = i + 1) {
+            if (patra_result_get_int(rs, i, 0) != 1) { fail("a row of the other table"); }
+            if (patra_result_get_int(rs, i, 2) != 3) { fail("a row of the other table"); }
+        }
+        patra_result_free(rs);
+    }
+    return 0;
+}
+
+# ── Conditions ────────────────────
+
+var _ck = 0;             # a condition: its kind and two values
+var _ca = 0;
+var _cb = 0;
+
+fn pick_cond(): i64 {
+    _ck = rnd(8);
+    _ca = rnd(8);
+    _cb = rnd(8);
+    if (_ck == 1) { _cb = _ca + rnd(4); }
+    if (_ck == 3) { _ca = 1 + rnd(_nextv); _cb = 1 + rnd(_nextv); }
+    if (_ck == 5) { _ca = _nextv - 1 - rnd(60); if (_ca < 0) { _ca = 0; } }
+    if (_ck == 7) { _ca = rnd(_nextv); _cb = _ca + rnd(40); }
+    return 0;
+}
+
+fn meets(i): i64 {
+    var v = load64(_v + i * 8);
+    var k = load64(_k + i * 8);
+    var j = load64(_j + i * 8);
+    if (_ck == 0) { return k == _ca; }
+    if (_ck == 1) { return k >= _ca && k < _cb; }
+    if (_ck == 2) { return j == _ca; }
+    if (_ck == 3) { return v == _ca || v == _cb; }
+    if (_ck == 4) { return k == _ca && j == _cb; }
+    if (_ck == 5) { return v > _ca; }
+    if (_ck == 6) { return k == _ca || k == _cb; }
+    return v > _ca && v <= _cb;
+}
+
+fn s_pair(a, b): i64 {
+    s_str(a);
+    s_num(_ca);
+    s_str(b);
+    s_num(_cb);
+    return 0;
+}
+
+fn s_cond(): i64 {
+    if (_ck == 0) { s_str(" WHERE k = "); s_num(_ca); }
+    if (_ck == 1) { s_pair(" WHERE k >= ", " AND k < "); }
+    if (_ck == 2) { s_str(" WHERE j = "); s_num(_ca); }
+    if (_ck == 3) { s_pair(" WHERE v = ", " OR v = "); }
+    if (_ck == 4) { s_pair(" WHERE k = ", " AND j = "); }
+    if (_ck == 5) { s_str(" WHERE v > "); s_num(_ca); }
+    if (_ck == 6) { s_pair(" WHERE k = ", " OR k = "); }
+    if (_ck == 7) { s_pair(" WHERE v > ", " AND v <= "); }
+    return 0;
+}
+
+fn matching(): i64 {
+    var n = 0;
+    for (var i = 0; i < _n; i = i + 1) { if (meets(i) != 0) { n = n + 1; } }
+    return n;
+}
+
+# ── What the indexes answer ────────────────────
+
+fn no_repeat(rs, col): i64 {
+    var n = patra_result_count(rs);
+    for (var a = 0; a < n; a = a + 1) {
+        for (var b = a + 1; b < n; b = b + 1) {
+            if (patra_result_get_int(rs, a, col) == patra_result_get_int(rs, b, col)) { fail("a row twice"); }
+        }
+    }
+    return 0;
+}
+
+fn check_lookup(): i64 {
+    pick_cond();
+    var sum = 0;
+    for (var i = 0; i < _n; i = i + 1) { if (meets(i) != 0) { sum = sum + load64(_v + i * 8); } }
+    s_new();
+    s_str("SELECT v FROM t");
+    s_cond();
+    var rs = patra_query(_db, _sql);
+    if (rs == 0) { fail("a query"); }
+    if (patra_result_count(rs) != matching()) { fail("the number of rows"); }
+    no_repeat(rs, 0);
+    patra_result_free(rs);
+    s_new();
+    s_str("SELECT SUM(v) FROM t");
+    s_cond();
+    rs = patra_query(_db, _sql);
+    if (rs == 0) { fail("an aggregate"); }
+    if (patra_result_get_int(rs, 0, 0) != sum) { fail("the sum"); }
+    patra_result_free(rs);
+    return 0;
+}
+
+# ORDER BY <indexed column> LIMIT n: n rows, none twice, the last of them where
+# the n-th of all the rows is.
+fn check_order(): i64 {
+    var col = rnd(3);
+    var desc = rnd(2);
+    var lim = 1 + rnd(_n + 20);
+    if (rnd(3) == 0) { lim = 1 + rnd(12); }
+    var arr = _v;
+    s_new();
+    s_str("SELECT v, k, j FROM t ORDER BY ");
+    if (col == 0) { s_str("v"); }
+    if (col == 1) { s_str("k"); arr = _k; }
+    if (col == 2) { s_str("j"); arr = _j; }
+    if (desc != 0) { s_str(" DESC"); }
+    s_str(" LIMIT ");
+    s_num(lim);
+    var rs = patra_query(_db, _sql);
+    if (rs == 0) { fail("an ordered query"); }
+    var want = lim;
+    if (want > _n) { want = _n; }
+    if (patra_result_count(rs) != want) { fail("the number of rows"); }
+    no_repeat(rs, 0);
+    if (want > 0) {
+        var last = patra_result_get_int(rs, want - 1, col);
+        var before = 0;
+        var ties = 0;
+        for (var i = 0; i < _n; i = i + 1) {
+            var x = load64(arr + i * 8);
+            if (x == last) { ties = ties + 1; }
+            elif (desc == 0 && x < last) { before = before + 1; }
+            elif (desc != 0 && x > last) { before = before + 1; }
+        }
+        if (before >= want || before + ties < want) { fail("not the first rows"); }
+    }
+    patra_result_free(rs);
+    return 0;
+}
+
+# The on-disk free list holds each page once. A killed statement can have written
+# a page it took, or a page it took and nothing names yet, further down: the list
+# ends there for the next statement that comes to it.
+fn check_free_list(): i64 {
+    var fd = _db_fd(_db);
+    var hdr = _db_hdr(_db);
+    patra_hdr_read(fd, hdr);
+    var b = fl_alloc(PAGE_SIZE);
+    var cur = load64(hdr + HDR_FREEHEAD);
+    var n = 0;
+    s_new();
+    while (cur != 0) {
+        if (page_read_checked(fd, hdr, cur, b) != PATRA_OK) { fail("the free list does not read"); }
+        if (load64(b + FP_TYPE) != PAGE_FREE) {
+            if (_mode == FK_PLAIN) { fail("the free list has a page in use"); }
+            cur = 0;
+            continue;
+        }
+        n = n + 1;
+        if (n > load64(hdr + HDR_PGCOUNT)) { fail("the free list is a cycle"); }
+        cur = load64(b + FP_NEXT);
+    }
+    fl_free(b);
+    return 0;
+}
+
+fn check(): i64 {
+    for (var i = 0; i < 6; i = i + 1) { check_lookup(); }
+    for (var i = 0; i < 4; i = i + 1) { check_order(); }
+    return 0;
+}
+
+# ── The statements ────────────────────
+
+var _op = 0;
+var _ins = 0;            # rows an INSERT puts in
+var _ok = 0;             # the statement's own condition
+var _oa = 0;
+var _ob = 0;
+var _set = 0;
+
+fn choose(): i64 {
+    _op = rnd(23);
+    if (_n < 60) { _op = 0; }
+    if (_n > 500) { _op = 12; }
+    _ins = 0;
+    if (_op < 9) { _ins = 1 + rnd(30); }
+    pick_cond();
+    _ok = _ck;
+    _oa = _ca;
+    _ob = _cb;
+    _set = rnd(8);
+    return 0;
+}
+
+fn own_cond(): i64 {
+    _ck = _ok;
+    _ca = _oa;
+    _cb = _ob;
+    return 0;
+}
+
+fn text_for(v): i64 {
+    var len = 0;
+    var z = rnd(6);
+    if (z < 3) { len = 1 + rnd(60); }
+    if (z == 3) { len = BY_DATA_MAX; }
+    if (z == 4) { len = 4000 + rnd(4500); }
+    memset(_text, 65 + v % 26, len);
+    return len;
+}
+
+fn insert_rows(db): i64 {
+    var r = PATRA_OK;
+    var st = patra_prepare(db, "INSERT INTO t (k, v, j, s, b) VALUES (?, ?, ?, 'some text', ?)");
+    for (var i = 0; i < _ins; i = i + 1) {
+        patra_bind_int(st, 0, rnd(8));
+        patra_bind_int(st, 1, _nextv + i);
+        patra_bind_int(st, 2, rnd(5));
+        patra_bind_text(st, 3, _text, text_for(_nextv + i));
+        var ri = patra_exec_prepared(db, st);
+        if (ri != PATRA_OK) { r = ri; }
+    }
+    patra_finalize(st);
+    return r;
+}
+
+# The statement choose() settled on, on `db`: its status.
+fn run_op(db): i64 {
+    if (_op < 9) { return insert_rows(db); }
+    var r = PATRA_OK;
+    s_new();
+    if (_op == 20) {
+        s_str("ALTER TABLE t ADD / DROP COLUMN z");
+        r = patra_exec(db, "ALTER TABLE t ADD COLUMN z INT");
+        if (r == PATRA_ERR_EXISTS) { r = patra_exec(db, "ALTER TABLE t DROP COLUMN z"); }
+        return r;
+    }
+    if (_op == 21) {
+        s_str("CREATE / DROP TABLE u");
+        r = patra_exec(db, "CREATE TABLE u (a INT, b INT, c INT)");
+        if (r == PATRA_ERR_EXISTS) { return patra_exec(db, "DROP TABLE u"); }
+        for (var i = 0; i < 5; i = i + 1) {
+            if (r == PATRA_OK) { r = patra_exec(db, "INSERT INTO u VALUES (1, 2, 3)"); }
+        }
+        return r;
+    }
+    own_cond();
+    if (_op == 22) { s_str("CREATE INDEX ON t (k)"); }
+    elif (_op < 14) { s_str("DELETE FROM t"); s_cond(); }
+    elif (_op < 17) { s_str("UPDATE t SET k = "); s_num(_set); s_cond(); }
+    elif (_op < 19) { s_str("UPDATE t SET j = "); s_num(_set % 5); s_cond(); }
+    else { s_str("VACUUM t"); }
+    return patra_exec(db, _sql);
+}
+
+# In a process of its own, which ends before a page write of the statement, or at
+# its end; half the time in a transaction.
+fn step_killed(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var tx = rnd(2);
+    var skip = rnd(14);
+    if (rnd(4) == 0) { skip = rnd(60); }
+    var pid = sys_fork();
+    if (pid == 0) {
+        var c = patra_open(_path);
+        patra_set_sync_mode(c, PATRA_SYNC_BATCH);
+        if (tx != 0) { patra_begin(c); }
+        _pt_write_fail_fd = _db_fd(c);
+        _pt_write_fail_skip = skip;
+        _pt_write_fail_short = 0 - 1;
+        _pt_write_fail_on = 1;
+        run_op(c);
+        if (tx != 0) { patra_commit(c); }
+        sys_exit(3);
+    }
+    var st = 0;
+    sys_waitpid(pid, &st, 0);
+    if (st != 0 && ((st >> 8) & 255) != 3) { fail("the child died"); }
+    _seed = _seed + 77;
+    #endif
+    return 0;
+}
+
+# With a page write or an allocation refused, once or from there on.
+fn step_faulty(): i64 {
+    var tx = rnd(3);
+    if (tx == 0) { patra_begin(_db); }
+    if (rnd(3) == 0) {
+        _pt_alloc_fail_skip = rnd(40);
+        _pt_alloc_fail_once = rnd(2);
+        _pt_alloc_fail_pages = rnd(2);
+        _pt_alloc_fail_on = 1;
+    } else {
+        _pt_write_fail_fd = _db_fd(_db);
+        _pt_write_fail_skip = rnd(30);
+        _pt_write_fail_once = rnd(2);
+        _pt_write_fail_short = 0;
+        _pt_write_fail_on = 1;
+    }
+    run_op(_db);
+    _pt_alloc_fail_on = 0;
+    _pt_write_fail_on = 0;
+    _pt_write_fail_once = 0;
+    if (tx == 0) { patra_commit(_db); }
+    return 0;
+}
+
+# A transaction of a few statements, committed or rolled back.
+fn step_transaction(): i64 {
+    patra_begin(_db);
+    var many = 1 + rnd(3);
+    for (var t = 0; t < many; t = t + 1) {
+        if (run_op(_db) != PATRA_OK) { fail("a statement in a transaction"); }
+        _nextv = _nextv + _ins;
+        read_rows();
+        check();
+        choose();
+    }
+    _ins = 0;
+    var had = _n;
+    s_new();
+    if (rnd(2) == 0) {
+        if (patra_commit(_db) != PATRA_OK) { fail("COMMIT"); }
+        read_rows();
+        if (_n != had) { fail("COMMIT changed the rows"); }
+    } elif (patra_rollback(_db) != PATRA_OK) { fail("ROLLBACK"); }
+    return 0;
+}
+
+# In autocommit, where what it must do is known.
+fn step_plain(): i64 {
+    own_cond();
+    var want = 0;
+    if (_op >= 9 && _op < 19) { want = matching(); }
+    var had = _n;
+    if (run_op(_db) != PATRA_OK) { fail("a statement"); }
+    if (_op >= 9 && _op < 19) { if (patra_rows_affected(_db) != want) { fail("the rows affected"); } }
+    if (_op < 9) { had = had + _ins; }
+    elif (_op < 14) { had = had - want; }
+    var stmt = fl_alloc(4096);
+    memcpy(stmt, _sql, strlen(_sql) + 1);
+    read_rows();
+    memcpy(_sql, stmt, strlen(stmt) + 1);
+    fl_free(stmt);
+    if (_n != had) { fail("the rows it left"); }
+    return 0;
+}
+
+fn run_seed(seed, mode): i64 {
+    _seed = seed;
+    _first = seed;
+    _mode = mode;
+    _nextv = 1;
+    _n = 0;
+    clean();
+    _db = patra_open(_path);
+    if (_db == 0) { fail("open"); }
+    patra_set_sync_mode(_db, PATRA_SYNC_BATCH);
+    patra_exec(_db, "CREATE TABLE t (k INT, v INT, j INT, s STR, b TEXT)");
+    patra_exec(_db, "CREATE INDEX vx ON t (v)");
+    patra_exec(_db, "CREATE INDEX jx ON t (j)");
+    if (mode == FK_CACHE) { patra_cache_enable(1); }
+    for (_step = 0; _step < FK_STEPS; _step = _step + 1) {
+        choose();
+        var way = rnd(10);
+        if (mode != FK_PLAIN && way < 3) {
+            if (mode == FK_FAULT && rnd(2) == 0) { step_faulty(); }
+            else { step_killed(); }
+            _nextv = _nextv + _ins;
+        } elif (way < 5) { step_transaction(); }
+        else { step_plain(); _nextv = _nextv + _ins; }
+        read_rows();
+        check();
+        check_free_list();
+    }
+    patra_close(_db);
+    patra_cache_enable(0);
+    clean();
+    return 0;
+}
+
+alloc_init();
+fl_init();
+patra_init();
+_v = fl_alloc(FK_ROWS * 8);
+_k = fl_alloc(FK_ROWS * 8);
+_j = fl_alloc(FK_ROWS * 8);
+_text = fl_alloc(20000);
+_sql = fl_alloc(4096);
+place();
+
+# 1.17.4 fails every one but the first.
+run_seed(1, FK_PLAIN);
+run_seed(13, FK_KILL);
+run_seed(22, FK_KILL);
+run_seed(22, FK_FAULT);
+run_seed(1, FK_CACHE);
+run_seed(2, FK_CACHE);
+sys_exit(0);
