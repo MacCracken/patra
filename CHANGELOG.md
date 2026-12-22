@@ -5,6 +5,85 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.5] - 2026-12-22 — rows, tables and threads a killed or waiting statement could cost
+
+The whole of `src/` read again after 1.17.4, and every defect it turned up fixed. None came with 1.17.4 or with cyrius
+6.8.0; the first is 1.17.1's. No call, SQL or file format changes: a consumer re-vendors, and that is all.
+
+**If a process was ever killed inside an autocommit statement, or a write failed in one, under 1.17.1 to 1.17.4**, an
+index can lack an entry for a row (first item below), and this release does not find that out. `CREATE INDEX ON t (col)`
+builds the unnamed index again; an `ALTER TABLE … ADD COLUMN` or `DROP COLUMN` builds every index of the table. Otherwise
+there is nothing to do.
+
+### Fixed
+
+- **A row vanished from every index lookup, silently and for good, after a kill and one ordinary `INSERT`.** A `DELETE`
+  killed after its data page leaves the rows that moved down a slot with entries naming the old one. The next row to take
+  that slot, under the key of the row that had moved, found an equal entry there and made none (since 1.17.1), so one
+  entry stood for two rows: `SELECT … WHERE state = 7` gave one row of two, `COUNT(*)` counted one, and neither a reopen
+  nor `VACUUM` helped. An `UPDATE` to such a key did the same. An index now has an entry for each row whatever is there
+  already, a delete takes out one of several equal ones, and a statement that fails takes back only what it made. Two
+  equal entries make lookups of that key read the table: slower, and right.
+- **`UPDATE` and `DELETE` by an index could miss a row and answer `PATRA_OK`.** They went by the page an index entry
+  names. In a transaction a `DELETE` that empties a page fills it from the next one and frees that; an entry that a
+  killed statement had left naming the wrong slot was not moved with its row, and once the freed page was the table's
+  again the statement looked there and found nothing. They check the rows now, as `SELECT` does. `INSERT OR IGNORE` on a
+  `STR` index could store a duplicate through the same kind of entry.
+- **`ORDER BY <indexed column> … LIMIT n` returned a row twice, or left one out,** where two entries lead to one row: 300
+  rows for 200 stored. It reads the table instead.
+- **`ALTER TABLE` could answer `PATRA_OK` and lose the whole table.** A statement killed after it took a page off the free
+  list leaves the list on disk starting with a page in use. Freeing another page, then that one, closed the list into a
+  cycle, and a statement that takes several pages before it writes them — `ALTER`, `CREATE TABLE`, an index split — was
+  given one page twice. A page is only ever linked to a free one now, and a file whose list is a cycle already is safe:
+  the list is given up when a page comes round.
+- **A program could stop for good with two databases and two threads.** An autocommit write waited for its file's lock
+  with the process-wide statement mutex held. With a transaction open on A, a second thread waiting to write A, and an
+  autocommit write or `patra_prepare` on *any other* database from inside the transaction, neither thread went on.
+  (1.14.0 had fixed it for the transaction's own handle.) A writer no longer holds that mutex while it waits, so one
+  waiting for a busy database holds up no writer of another; `patra_prepare` takes no lock at all.
+- **With the page cache on (`patra_cache_enable(1)`), a statement killed in another process left this one serving the old
+  pages, and its next write put them back.** Rows that had been deleted returned, some with `TEXT` that no longer read. An
+  autocommit statement now moves the file's commit generation before its first page instead of after its last.
+- **`jsonl_append` to a pipe on an Intel Mac, or to a console on Windows, answered `PATRA_ERR_IO` for a record it had
+  written.** Both refuse the flush with an answer patra did not know. An fd that has no position has nothing to flush, on
+  every target. Seen before and after on both machines.
+
+### Security
+
+For a `.patra` file made by someone else (`SECURITY.md`, *Threat model*); an ordinary file never has any of these.
+
+- **A 24 KB file could make a `SELECT` take 2 GB of memory.** A `TEXT` / `BYTES` length was bounded by the page count in
+  the same file's header. It is held to the pages the file has, and reads as length -1, `PATRA_ERR_PAGE`, past them.
+- **A chain that comes back on itself read as `PATRA_OK`**, one page repeated, when its pages filled the length exactly.
+  It is `PATRA_ERR_PAGE`.
+- **A `STR` slot with no NUL was read on into the next column, the next row or past the page buffer** by `LIKE`, `<`, `>`
+  and `ORDER BY`, and a column's name with none ran on into the next in `patra_result_col_name`. Both end at their slot.
+
+### Changed
+
+- **Cost.** An autocommit statement that changes a page makes two more system calls, an `lseek` and an 8-byte `write` (an
+  `INSERT` 19, was 17); a `SELECT`, a statement that changes nothing and a transaction make none. A statement that frees
+  pages reads one page more. Instructions on a 400-row table, 1.17.4 and this, counted under qemu-user: `INSERT` in
+  autocommit 26,480 and 26,738, point `SELECT` 20,570 and 20,524, `UPDATE` by its key 41,934 and 42,411, `DELETE` by its
+  key 89,231 and 91,919, an ordered `LIMIT 51` 170,672 and 175,891, a `LIKE` over every row 383,262 and 375,011. The
+  benchmarks were not timed: the machine was shared.
+- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,528 lines, 495,377 B (was 11,215 and 480,431), with the same 14
+  sidecar leaves. Demo 186,664 B DCE-on (was 182,544), 319,472 B DCE-off (was 315,352).
+- The db handle is 104 bytes (was 96): a mutex of its own, so that one autocommit write at a time uses its lock. A thread
+  that has taken a page off the free list keeps 264 bytes more, which `patra_thread_release()` gives back with the rest.
+- Comments and the roadmap: `memset` / `memcpy` have gone a word at a time since cyrius 6.7.19 (patra's own pair still
+  takes fewer instructions, and stays), and patra no longer needs `ENOTSUP` from the stdlib.
+
+Rows: `tests/tcyr/patra.tcyr` +202, eight new groups and a pipe's rows in an old one, each with rows red on 1.17.4; 38
+mutants, 37 killed, the other a bound on how far a comparison reads that changes no answer. New harness `fuzz/fuzz_kill.fcyr`: random statements, a third of them killed or
+refused part-way, checked against a plain scan. 1.17.4 fails its five runs that kill; by hand, at 1,000 statements each,
+1.17.4 fails 65 runs of 90 and this none of 320.
+
+Gates, all on 6.8.0: 2,736 / 2,736 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz ·
+libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` and on hardware (pi) 2,736 / 2,736 and
+24 / 24; macOS on hardware, both architectures (ecb, ach), 2,414 / 2,414 and 24 / 24; the Windows build under wine and on
+hardware (cass) 2,405 / 2,405 and 24 / 24. Fuzz, libro and vidya pass on each.
+
 ## [1.17.4] - 2026-12-21 — a thread can give back what patra keeps for it; cyrius 6.8.0
 
 ### Added

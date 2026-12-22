@@ -110,7 +110,9 @@ most 255 bytes (`PATRA_ERR_ROWSZ`) and no NUL (`PATRA_ERR_PARAM`); use `TEXT` or
 **If a process dies** inside a transaction, the next statement on any handle undoes
 it. Outside one there is no undo: an autocommit statement killed part-way leaves
 the rows it had reached, findable by every index, and running it again completes
-it (1.17.1).
+it. (Since 1.17.5. From 1.17.1 to 1.17.4 the next `INSERT` or `UPDATE` could cost an
+index a row; `CREATE INDEX ON t (col)`, or an `ALTER TABLE` that adds or drops a
+column, builds one again.)
 
 ### Dependencies
 
@@ -124,7 +126,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.17.4"
+tag = "1.17.5"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",

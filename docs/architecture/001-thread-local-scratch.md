@@ -112,10 +112,12 @@ process may have no TLS block to read. `test_thread_release_keeps_nothing` and
 
 ## Platform note
 
-On macOS / AGNOS the stdlib degrades `thread_local` to a **process-global**
-`.bss` fallback (`_tlocal_macos`) — single-thread-safe only. In practice this
-is moot for patra: cyrius worker threads are `clone`-only (Linux x86_64 /
-aarch64), so the multi-threaded path never runs on the fallback.
+Corrected at v1.17.5. Threads are real, and slots per thread, on **Linux**, **macOS**
+(both architectures since cyrius 6.6.19: a registry keyed by the thread) and
+**Windows** (a TLS index); the suite's thread tests run on all three. **agnos** runs
+one thread, and its slots are one process-global array. This note used to say that
+macOS shared one array too and that threads were `clone`-only; that was so when it
+was written.
 
 The stdlib's `fdlopen` ordering caveat (call `thread_local_init` *after*
 `fdlopen_init_full`, which clobbers `%fs` on x86_64) is **N/A for patra** —

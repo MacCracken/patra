@@ -86,7 +86,11 @@ concurrent reads.
   so TLS isolation is load-bearing only on Linux/aarch64, where it works. The
   single-threaded path keeps the no-op lock contract (`_patra_mtx` /
   `_pt_alloc_mtx` are 0 before `patra_init`).
-  **Update (v1.16.1):** that is not a supported mode. Without `patra_init` the
+  **Update (v1.17.5):** macOS and Windows have threads and per-thread slots now
+  (architecture note 001, *Platform note*), so the isolation is load-bearing there
+  too. And a writer no longer waits for a file's lock with the statement mutex held
+  ([note 002](../architecture/002-flock-non-counted.md)).
+  **Update (v1.16.1):** the 0-mutex path is not a supported mode. Without `patra_init` the
   page slab has no TLS block and the page cache no mutex, and `patra_open`
   died with SIGSEGV; `patra_open` and `patra_cache_enable(1)` now refuse until
   `patra_init` has run (`patra_initialized()` reports it). The 0-means-no-lock
