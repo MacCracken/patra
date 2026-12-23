@@ -527,6 +527,90 @@ fn _p_no_bump(): i64 {
     return 0;
 }
 
+# ── Round after round ────────────────────
+
+# Pages mapped into the process (Linux; 0 elsewhere).
+fn _mapped(): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    var b[128];
+    var n = file_read_all("/proc/self/statm", &b, 127);
+    var v = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (load8(&b + i) == 32) { return v; }
+        v = v * 10 + load8(&b + i) - 48;
+    }
+    #endif
+    return 0;
+}
+
+# The number of mappings (Linux; 0 elsewhere).
+fn _mappings(): i64 {
+    var v = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    var b = fl_alloc(65536);
+    var n = file_read_all("/proc/self/maps", b, 65536);
+    for (var i = 0; i < n; i = i + 1) { if (load8(b + i) == 10) { v = v + 1; } }
+    fl_free(b);
+    #endif
+    return v;
+}
+
+fn _rounds(n, init): i64 {
+    var bad = 0;
+    for (var i = 0; i < n; i = i + 1) {
+        if (init != 0) { if (patra_init() != PATRA_OK) { bad = bad + 1; } }
+        if (_mix(_rpath) != 0) { bad = bad + 1; }
+        alloc_reset();
+        var p = alloc(65536);
+        for (var k = 0; k < 65536; k = k + 8) { store64(p + k, PL_FILL); }
+    }
+    return bad;
+}
+
+fn _flat(init): i64 {
+    _init();
+    _mix_rows = 10;
+    _mix_sync = PATRA_SYNC_BATCH;
+    patra_cache_enable(1);
+    patra_cache_enable(0);
+    assert_eq(_rounds(3, init), 0, "three rounds");
+    var maps = _mappings();
+    var pages = _mapped();
+    #ifdef CYRIUS_TARGET_LINUX
+    assert(pages > 0 && maps > 0, "premise: both are counted");
+    #endif
+    var ar = _fl_arena;
+    var pos = _fl_arena_pos;
+    assert_eq(_rounds(100, init), 0, "a hundred more");
+    assert_eq(_mappings(), maps, "no mapping more");
+    assert_eq(_mapped(), pages, "and no page more");
+    assert_eq(_fl_arena, ar, "no arena of the freelist's");
+    assert_eq(_fl_arena_pos, pos, "and no block of one");
+    return 0;
+}
+
+fn _p_flat(): i64 { return _flat(0); }
+fn _p_flat_init(): i64 { return _flat(1); }
+
+# With all three locks held patra_init could not allocate: it goes on with the
+# scratch this thread has, and it makes no lock anew.
+fn _p_init_keeps_held(): i64 {
+    _init();
+    mutex_lock(_pt_alloc_mtx);
+    mutex_lock(_patra_mtx);
+    mutex_lock(_pc_mtx);
+    _init();
+    assert_eq(mutex_trylock(_pt_alloc_mtx), 0, "the allocator's mutex is still held");
+    assert_eq(mutex_trylock(_patra_mtx), 0, "the statement mutex is still held");
+    assert_eq(mutex_trylock(_pc_mtx), 0, "the page cache's mutex is still held");
+    mutex_unlock(_pt_alloc_mtx);
+    mutex_unlock(_patra_mtx);
+    mutex_unlock(_pc_mtx);
+    _init();
+    _free_lock(_patra_mtx, "and free once it is given back");
+    return 0;
+}
+
 fn main() {
     _row(&_init, &_s_alloc_lock, "the allocator's mutex");
     _row(&_init, &_s_stmt_lock, "the statement mutex");
@@ -549,6 +633,9 @@ fn main() {
     _row(&_f_held, &_s_held_close, "one closed after");
     _row(&_init, &_s_refused_open, "an open that fails after");
     _row1(&_p_no_bump, "patra keeps nothing on alloc()'s heap");
+    _row1(&_p_flat, "a hundred resets leave the process as large as it was");
+    _row1(&_p_flat_init, "and a hundred with patra_init before each");
+    _row1(&_p_init_keeps_held, "patra_init needs nothing new, and frees no lock");
     # Last: a process that has started a thread opens no scope (alloc_push), and
     # on Windows the rows share one.
     _row1(&_p_init_beside_a_holder, "patra_init frees no lock another thread holds");

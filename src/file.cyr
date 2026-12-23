@@ -835,6 +835,10 @@ var TLS_HELD = 0 - 1;
 # 1.17.5: 1 while this thread's statement holds the statement mutex (lib.cyr
 # _stmt_lock).  #skip-lint
 var TLS_STMTMTX = 0 - 1;
+# 1.17.6: _PT_TLS_MINE in a TLS block patra_init has set up (lib.cyr
+# _patra_tls_kept).  #skip-lint
+var TLS_MINE = 0 - 1;
+const _PT_TLS_MINE = 0x5041545241544C53;
 
 fn _patra_tls_ensure(): i64 {
     if (_patra_tls_ready == 1) { return 0; }
@@ -857,6 +861,8 @@ fn _patra_tls_ensure(): i64 {
         TLS_HELD = thread_local_alloc();
         # 1.17.5: whether it holds the statement mutex (lib.cyr).
         TLS_STMTMTX = thread_local_alloc();
+        # 1.17.6: whether patra_init has set this block up (lib.cyr).
+        TLS_MINE = thread_local_alloc();
         # 1.17.1: ordered after the slot numbers it publishes, for a loser on a
         # weakly ordered core.
         atomic_fence();
