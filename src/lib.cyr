@@ -120,12 +120,15 @@ enum RsOff {
 # serialize the transaction span themselves (or keep transactions on one
 # thread). See roadmap § concurrency P1/P2.
 #
-# `mutex_new()` heap-allocates the 8-byte lock cell in patra_init. The
-# lock/unlock helpers no-op while it is 0. That is NOT a supported
-# single-threaded mode: patra_init must run before patra_open, which refuses
-# without it (1.16.1, `_patra_inited` below) — the page slab needs the TLS block
-# patra_init installs, and the page cache needs `_pc_mtx`.
+# patra_init points `_patra_mtx` at its cell, which is patra's own data (1.17.6;
+# file.cyr _pt_alloc_mtx says why it is not mutex_new()'s). The lock/unlock
+# helpers no-op while it is 0. That is NOT a supported single-threaded mode:
+# patra_init must run before patra_open, which refuses without it (1.16.1,
+# `_patra_inited` below) — the page slab needs the TLS block patra_init installs,
+# and the page cache needs `_pc_mtx`.
 var _patra_mtx = 0;
+var _patra_mtx_cell = 0;
+var _patra_mtx_pid = 0;     # the process the three cells are locks of
 
 fn _patra_lock(): i64 {
     if (_patra_mtx == 0) { return 0; }
@@ -151,9 +154,8 @@ fn _patra_unlock(): i64 {
 # A flag of its own, set as patra_init's last step, rather than a test of
 # `_patra_mtx`, so its meaning cannot drift with what patra_init allocates.
 # Not lazy init: patra_init installs a TLS block on the calling thread, which a
-# `thread_create` worker must not do; it replaces two mutexes another thread
-# may hold (`_pt_alloc_mtx`, `_patra_mtx`); and it turns an armed page cache
-# off. Called from patra_open, it would trade a loud crash for a quiet one.
+# `thread_create` worker must not do, and it turns an armed page cache off.
+# Called from patra_open, it would trade a loud crash for a quiet one.
 var _patra_inited = 0;
 
 # Public: has patra_init succeeded in this process? 1 or 0. For a library that
@@ -161,6 +163,26 @@ var _patra_inited = 0;
 # patrastore_open). Process-wide: it cannot tell whether the CALLING thread has
 # a TLS block — a foreign thread still needs its own thread_local_init().
 fn patra_initialized(): i64 { return _patra_inited; }
+
+# Name patra's three locks (1.17.6), each free in a new process.
+#
+# ⚠ In a fork child, too, and only there: a lock another of the parent's threads
+# held at the fork stays held in the child, where no thread is left to give it
+# back. The one that calls patra_init there is alone, so it may free them (until
+# 1.17.6 every call made two of the three anew). In the process they belong to,
+# patra_init called again leaves them as they are, held or free.
+fn _patra_locks_init(): i64 {
+    var pid = sys_getpid();
+    if (_patra_mtx_pid != pid) {
+        _pt_alloc_mtx_cell = 0;
+        _pc_mtx_cell = 0;
+        _patra_mtx_cell = 0;
+        _patra_mtx_pid = pid;
+    }
+    _pt_alloc_mtx = &_pt_alloc_mtx_cell;
+    _patra_mtx = &_patra_mtx_cell;
+    return 0;
+}
 
 # Initialize patra (call once before use, before spawning threads). Returns
 # PATRA_OK, or PATRA_ERR_IO when an allocation it needs is refused (1.16.1; it
@@ -178,10 +200,9 @@ fn patra_init(): i64 {
         _pt_err("patra: patra_init failed: allocation refused");
         return PATRA_ERR_IO;
     }
-    _pt_alloc_mtx = mutex_new();
+    _patra_locks_init();
     _pc_init();
     _sql_init();
-    _patra_mtx = mutex_new();
     # 1.14.0: the per-database WAL slot table. Allocated once here so no
     # transaction path has to lazily initialise it under a race — the shape
     # v1.13.11 had to fix in pcache.cyr. wal_start also calls it, defensively;
@@ -200,12 +221,7 @@ fn patra_init(): i64 {
         _pt_zero_page = zp;
     }
 
-    # A missing mutex is a fault at its first lock (`_pc_mtx`) or a statement
-    # path that silently runs unlocked (`_patra_mtx`, `_pt_alloc_mtx`).
     var ok = 1;
-    if (_pt_alloc_mtx == 0) { ok = 0; }
-    if (_pc_mtx == 0) { ok = 0; }
-    if (_patra_mtx == 0) { ok = 0; }
     if (wr != 0) { ok = 0; }
     if (_pt_spare_free == 0) { ok = 0; }
     if (_pt_spare_scratch == 0) { ok = 0; }

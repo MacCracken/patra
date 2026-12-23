@@ -702,7 +702,16 @@ var _pt_zero_page = 0;
 # LOCK-ORDER INVARIANT: the page cache (pcache.cyr, added later) must NEVER hold
 # its _pc_mtx across an _pt_alloc / _pt_free call — allocation is always done
 # outside the cache lock, so the two mutexes never nest.
+#
+# ⚠ The cell is a word of patra's own data (1.17.6), as _patra_mtx's (lib.cyr)
+# and _pc_mtx's (pcache.cyr) are; a zeroed one is a free lock (lib/sync.cyr, and
+# DB_MTX). All three were mutex_new()'s, on alloc()'s heap: alloc_reset() gave
+# them to the program, whose next bytes there read as a lock held for good, and
+# the next statement never returned. patra_init sets the three names, always to
+# the same cells, so calling it again cannot put a free lock in the place of one
+# another thread holds.
 var _pt_alloc_mtx = 0;
+var _pt_alloc_mtx_cell = 0;
 
 # Test-only fault seam (1.16.2), the allocation twin of _pt_fdatasync's: while
 # `_pt_alloc_fail_on` is 1, _pt_alloc returns 0 once `_pt_alloc_fail_skip` more

@@ -1,0 +1,223 @@
+# patra_reset.tcyr -- patra goes on working after alloc_reset(), and leaves the
+# memory it gives back alone (1.17.6)
+#
+# alloc_reset() gives everything alloc() handed out to the program again, and the
+# reset of an allocation scope (alloc_push) does the same for what was taken in
+# it. patra kept its mutexes, its reserved pages, the page of zeros and the page
+# cache's tables there. After a reset the next statement never returned (a mutex
+# cell holding the program's bytes reads as locked), and what got past that wrote
+# into the program's data, or wrote the program's data into the database. (Cyrius
+# issue 2026-12-22-four-folds-keep-alloc-memory-across-alloc-reset; why nothing is
+# kept there now: docs/architecture/007-memory-kept-across-alloc-reset.md.)
+#
+# A row is two functions: the first calls patra, then the memory goes to the
+# program, which fills it with a pattern, and the second calls patra again and
+# says whether the answer is right. The pattern must be whole after it. Each row
+# runs both ways, across alloc_reset() and with the first function in an
+# alloc_push scope.
+#
+# Each runs in a process of its own (sys_fork), because what is under test is
+# patra's first call in a process, and because without the repair most of them
+# hang or crash: here that is one red row, named, after a deadline. Windows has
+# no fork, so there they run one after another in this process, made to look as
+# if patra had not run yet (_virgin).
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "lib/thread.cyr"
+include "tests/scratch_path.cyr"
+
+var _rpath = _scr("/tmp/patra_reset_test.patra");
+var _rpathb = _scr("/tmp/patra_reset_test_b.patra");
+var _rwal = _scr("/tmp/patra_reset_test.patra.wal");
+var _rjl = _scr("/tmp/patra_reset_test.jsonl");
+var _rnodir = _scr("/tmp/patra_reset_no_such_directory/x.patra");
+
+# ── The program's memory ────────────────────
+
+# More than everything patra ever took from alloc(): the cache's pool is 4.1 MB.
+const PL_WORDS = 786432;
+const PL_FILL = 0x5555555555555555;
+var _pl = 0;
+
+fn _plant(p): i64 {
+    assert(p != 0, "premise: the program has its block");
+    for (var i = 0; i < PL_WORDS; i = i + 1) { store64(p + i * 8, PL_FILL); }
+    _pl = p;
+    return 0;
+}
+
+# How many of its words are not what the program wrote.
+fn _pl_changed(): i64 {
+    var n = 0;
+    for (var i = 0; i < PL_WORDS; i = i + 1) { if (load64(_pl + i * 8) != PL_FILL) { n = n + 1; } }
+    return n;
+}
+
+# ── Running a row ────────────────────
+
+enum Mode { M_RESET = 0; M_SCOPE = 1; M_PLAIN = 2; }
+
+fn _halves(first, second, mode): i64 {
+    if (mode == M_PLAIN) { fncall0(first); return 0; }
+    if (mode == M_RESET) {
+        fncall0(first);
+        alloc_reset();
+        _plant(alloc(PL_WORDS * 8));
+    } else {
+        var ar = arena_allocator(PL_WORDS * 8 + 64);
+        assert_eq(alloc_push(ar), 0, "premise: a scope");
+        fncall0(first);
+        alloc_pop();
+        reset_via(ar);
+        _plant(alloc_via(ar, PL_WORDS * 8));
+    }
+    fncall0(second);
+    assert_eq(_pl_changed(), 0, "no word of the program's memory changed");
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# 0 when the row passed in its process; the number of its failures, 1000 + the
+# signal that ended it, or 2000 when it had not ended after two minutes.
+fn _run(first, second, mode): i64 {
+    var pid = sys_fork();
+    if (pid == 0) {
+        _assert_fail = 0;
+        _halves(first, second, mode);
+        sys_exit(_assert_fail);
+    }
+    if (pid < 0) { return 3000; }
+    var st[8];
+    store64(&st, 0);
+    for (var ms = 0; ms < 120000; ms = ms + 5) {
+        if (sys_waitpid(pid, &st, 1) == pid) {
+            var s = load32(&st);
+            if ((s & 127) != 0) { return 1000 + (s & 127); }
+            return (s >> 8) & 255;
+        }
+        sleep_ms(5);
+    }
+    sys_kill(pid, 9);
+    sys_waitpid(pid, &st, 0);
+    return 2000;
+}
+#endif
+
+#ifdef CYRIUS_TARGET_WIN
+fn _virgin(): i64 {
+    _patra_inited = 0;
+    _pt_zero_page = 0;
+    _pc_on = 0;
+    _pc_keys = 0;
+    _pc_reg_fd = 0;
+    return 0;
+}
+
+fn _run(first, second, mode): i64 {
+    var f0 = _assert_fail;
+    _virgin();
+    _halves(first, second, mode);
+    return _assert_fail - f0;
+}
+#endif
+
+fn _row(first, second, name): i64 {
+    test_group(name);
+    assert_eq(_run(first, second, M_RESET), 0, "across alloc_reset()");
+    assert_eq(_run(first, second, M_SCOPE), 0, "and out of an allocation scope");
+    return 0;
+}
+
+fn _row1(only, name): i64 {
+    test_group(name);
+    assert_eq(_run(only, 0, M_PLAIN), 0, "holds");
+    return 0;
+}
+
+fn _init(): i64 { assert_eq(patra_init(), PATRA_OK, "patra_init"); return 0; }
+
+fn _num(db, sql): i64 {
+    var rs = patra_query(db, sql);
+    if (rs == 0) { return 0 - 1; }
+    var v = 0 - 2;
+    if (patra_result_count(rs) == 1) { v = patra_result_get_int(rs, 0, 0); }
+    patra_result_free(rs);
+    return v;
+}
+
+# ── The mutexes ────────────────────
+
+fn _free_lock(m, name): i64 {
+    var got = mutex_trylock(m);
+    assert_eq(got, 1, name);
+    if (got == 1) { mutex_unlock(m); }
+    return 0;
+}
+
+fn _s_alloc_lock(): i64 { return _free_lock(_pt_alloc_mtx, "the allocator's mutex is free"); }
+fn _s_stmt_lock(): i64 { return _free_lock(_patra_mtx, "the statement mutex is free"); }
+fn _s_cache_lock(): i64 { return _free_lock(_pc_mtx, "the page cache's mutex is free"); }
+
+var _hold_at = 0;
+
+fn _holder(arg): i64 {
+    _patra_lock();
+    _hold_at = 1;
+    while (atomic_load(&_hold_at) == 1) { sleep_ms(1); }
+    _patra_unlock();
+    return 0;
+}
+
+fn _p_init_beside_a_holder(): i64 {
+    _init();
+    var th = thread_create(&_holder, 0);
+    assert(th != 0, "premise: a thread");
+    while (atomic_load(&_hold_at) == 0) { sleep_ms(1); }
+    _init();
+    assert_eq(mutex_trylock(_patra_mtx), 0, "patra_init leaves another thread its lock");
+    atomic_store(&_hold_at, 2);
+    thread_join(th);
+    _free_lock(_patra_mtx, "which gives back the one it took");
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# A child forked while another thread of its parent was in a statement.
+fn _p_init_in_a_fork_child(): i64 {
+    _init();
+    mutex_lock(_pt_alloc_mtx);
+    mutex_lock(_patra_mtx);
+    mutex_lock(_pc_mtx);
+    var pid = sys_fork();
+    if (pid == 0) {
+        _init();
+        _free_lock(_pt_alloc_mtx, "the allocator's mutex is free in the child");
+        _free_lock(_patra_mtx, "and the statement mutex");
+        _free_lock(_pc_mtx, "and the page cache's");
+        sys_exit(_assert_fail);
+    }
+    var st[8];
+    store64(&st, 0);
+    sys_waitpid(pid, &st, 0);
+    assert_eq(load32(&st) & 0xFFFF, 0, "the child calls patra_init and can go on");
+    assert_eq(mutex_trylock(_patra_mtx), 0, "the parent's locks are as they were");
+    return 0;
+}
+#endif
+
+fn main() {
+    _row(&_init, &_s_alloc_lock, "the allocator's mutex");
+    _row(&_init, &_s_stmt_lock, "the statement mutex");
+    _row(&_init, &_s_cache_lock, "the page cache's mutex");
+    #ifndef CYRIUS_TARGET_WIN
+    _row1(&_p_init_in_a_fork_child, "a fork child, where nobody can give a lock back");
+    #endif
+    # Last: a process that has started a thread opens no scope (alloc_push), and
+    # on Windows the rows share one.
+    _row1(&_p_init_beside_a_holder, "patra_init frees no lock another thread holds");
+    return assert_summary();
+}
+
+var r = main();
+sys_exit(r);

@@ -147,6 +147,12 @@ jobs:
         # patra_open.
         run: cyrius test --timeout 300 tests/tcyr/patra_uninit.tcyr
 
+      - name: patra goes on after alloc_reset()
+        # A process of its own for each row (1.17.6): alloc_reset() takes back
+        # every byte alloc() gave, a test program's as well as patra's. Until then
+        # the first statement after it never returned.
+        run: cyrius test --timeout 300 tests/tcyr/patra_reset.tcyr
+
       - name: dist/patra.cyr compiles when included alone
         # A consumer that vendors the bundle writes `include "dist/patra.cyr"`
         # and nothing else. Run from a staging dir with NO cyrius.cyml: in the

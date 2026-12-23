@@ -57,7 +57,8 @@ var _pc_on = 0;     # master switch: 0 = disabled (default), 1 = enabled
 var _pc_keys = 0;   # alloc(PC_CAP*8): page number per slot, 0 = empty
 var _pc_owns = 0;   # alloc(PC_CAP*8): owning database id per slot (1.14.0)
 var _pc_bufs = 0;   # alloc(PC_CAP*8): pointer to a PAGE_SIZE buffer per slot
-var _pc_mtx = 0;    # mutex cell (lib/sync.cyr)
+var _pc_mtx = 0;    # &_pc_mtx_cell once patra_init has run (file.cyr _pt_alloc_mtx says why)
+var _pc_mtx_cell = 0;
 
 # ── fd -> database identity (1.14.0) ──────────────
 #
@@ -227,12 +228,11 @@ fn _pc_hash(dbid, num): i64 {
     return ((num * 2654435761) ^ (dbid * 1099511628211)) & (PC_CAP - 1);
 }
 
-# Called from patra_init. Creates only the (cheap) mutex cell; the 4MB buffer
-# pool is deferred to the first patra_cache_enable(1) so default-off consumers  #skip-lint
-# allocate nothing.
+# Called from patra_init. The 4MB buffer pool is not taken here but by the first
+# patra_cache_enable(1), so default-off consumers allocate nothing.
 fn _pc_init(): i64 {
     _pc_on = 0;
-    if (_pc_mtx == 0) { _pc_mtx = mutex_new(); }
+    _pc_mtx = &_pc_mtx_cell;
     return 0;
 }
 
