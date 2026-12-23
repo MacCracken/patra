@@ -81,6 +81,16 @@ allocation it needs is refused. A library that wraps patra can ask first:
 process-wide, so it cannot vouch for a thread that has no TLS block (see the
 *Concurrent readers* note below).
 
+**A program that resets its heap (1.17.6)** calls `patra_init` once, like any other.
+patra keeps nothing on `alloc()`'s heap, so `alloc_reset()` and an allocation scope
+(`alloc_push`) leave it working, and leave the memory they give back alone: until
+1.17.6 the next statement never returned, or patra wrote into the program's data.
+Handles, prepared statements, result sets and an open transaction stay good across a
+reset. Two things are the program's: **close a handle before losing its pointer**
+(nothing can close the database afterwards, and a transaction left open on it holds the
+file's lock, so the next statement on another handle waits for good), and bind text
+again, since `patra_bind_text` stores the pointer it is given.
+
 **Failures are reported (1.16.2).** A failed `fdatasync` is `PATRA_ERR_IO` from the
 statement, `patra_flush`, `patra_set_sync_mode` or `patra_close`, and stays so for
 that handle's flush and close until the database is reopened (Linux reports a

@@ -94,7 +94,8 @@ generation when its WAL is replayed.
 
 **The pool is published last (v1.13.11).** `_pc_alloc` builds its three tables in
 locals, under `_pc_mtx`, and assigns `_pc_keys` — the global its own guard tests —
-after the others. Assigned first, it let a second `patra_cache_enable(1)` arm the
+after the others. (Tables and pages are one block since v1.17.6, out of `alloc()`'s
+heap: [note 007](007-memory-kept-across-alloc-reset.md).) Assigned first, it let a second `patra_cache_enable(1)` arm the
 cache over a pool that was still null.
 
 ## The BYTES/TEXT result caveat (pre-existing TOCTOU) — CLOSED in v1.12.8

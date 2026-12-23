@@ -35,6 +35,7 @@ the authoritative map:
 | 10 | `src/file.cyr` (`TLS_GENOUT`) | the generation the running statement has yet to write (**v1.17.5**) |
 | 11 | `src/file.cyr` (`TLS_HELD`) | block ptr: the free-list pages it has taken and not written (**v1.17.5**) |
 | 12 | `src/file.cyr` (`TLS_STMTMTX`) | 1 while the thread's statement holds the statement mutex (**v1.17.5**) |
+| 13 | `src/file.cyr` (`TLS_MINE`) | `_PT_TLS_MINE` in a block `patra_init` has set up (**v1.17.6**) |
 
 Accessors: `_stoks()` / `_spr()` / `_sntoks()` read the first three,
 `_set_sntoks()` writes the third; `_lexerr()` / `_set_lexerr()` the fourth
@@ -43,7 +44,7 @@ slab uses the next two directly. `_bt_err_get` / `_bt_err_set`,
 `_tbl_rows_affected_get` / `_set`, `_pt_wfail_get` / `_set`,
 `_pt_freed_get` / `_set`, `_pt_genout_set` / `_pt_gen_out` and the `_held_*`
 functions the next, one each; `_stmt_lock`, `_stmt_unlock` and `_stmt_flock`
-(`src/lib.cyr`) the last.
+(`src/lib.cyr`) the next; `patra_init` and `_patra_tls_kept` the last.
 (A slot for the row `tbl_insert` stored last went at v1.17.1: the function that
 stores the row now indexes it.)
 
@@ -76,7 +77,10 @@ statement mutex (writers still take it; readers don't — see
 ## The init contract (differs by thread origin)
 
 - `patra_init` calls `thread_local_init()` for the **calling** (main or
-  foreign) thread (`src/lib.cyr:122`), before `_sql_init`.
+  foreign) thread (`src/lib.cyr`), before `_sql_init`. Called again before any
+  thread has been started, it keeps the block it set up (v1.17.6,
+  [note 007](007-memory-kept-across-alloc-reset.md)): on Linux a new one would
+  lose the old, with everything its slots name.
 - Worker threads spawned via `lib/thread.cyr` receive their TLS block for
   free via `CLONE_SETTLS` — they **must NOT** call `thread_local_init`
   (doing so would re-install the register over an already-valid block).

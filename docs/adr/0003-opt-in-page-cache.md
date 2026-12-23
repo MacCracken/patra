@@ -77,6 +77,11 @@ regress the common (warm) case.
   never freed), so the cache never touches the non-thread-safe freelist at
   runtime. Lock-order invariant: `_pc_mtx` is never held across an `_pt_alloc` /
   `_pt_free` (`src/file.cyr:229`).
+  **Update (v1.17.6):** superseded. The freelist has had a lock of its own since
+  cyrius 6.5.19, and `alloc()`'s heap is the program's to take back
+  (`alloc_reset()`). The buffers are one freelist block, taken once by `_pt_keep`;
+  the lock-order invariant stands
+  ([note 007](../architecture/007-memory-kept-across-alloc-reset.md)).
 - **Probe-with-holes.** `_pc_evict` zeroes a key mid-window, so `_pc_get` /
   `_pc_put` scan the full `PC_PROBE_MAX` window rather than stopping at the
   first empty slot — the classic open-addressing-deletion bug.
