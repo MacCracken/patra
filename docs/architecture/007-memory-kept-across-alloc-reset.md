@@ -35,12 +35,16 @@ Nothing is rebuilt after a reset, because nothing patra keeps is on that heap:
   in the child to give it back.
 - **The pages, the registry and the pool are three blocks of the freelist's**, taken
   by `_pt_keep` (`src/file.cyr`) and never given back. The freelist maps its own
-  memory, which neither kind of reset touches, on agnos either.
+  memory, which neither kind of reset touches, on agnos either. `patra_init` takes
+  the first, before the program has threads that call patra. The other two are taken
+  with `_pc_mtx` held: two threads can be in their first `patra_open` at once, and
+  until 1.17.6 each built a registry, the later in the place of the earlier, whose
+  handle then went without the page cache.
 - **The rest was there already**: the WAL slots, handles, prepared statements,
   result sets, and each thread's parse scratch and page slab, by `_pt_alloc`.
 
-`_pt_keep` is `fl_alloc`, not `_pt_alloc`: the pool is taken with `_pc_mtx` held,
-which must not nest with `_pt_alloc_mtx`, and an armed allocation seam
+`_pt_keep` is `fl_alloc`, not `_pt_alloc`: `_pc_mtx`, held for two of the three, must
+not nest with `_pt_alloc_mtx`, and an armed allocation seam
 ([note 004](004-test-fault-seams.md)) means a statement's allocations. It honours
 `ALLOC_MAX`, as `alloc()` does, which is how a test refuses it one.
 
@@ -48,9 +52,10 @@ which must not nest with `_pt_alloc_mtx`, and an armed allocation seam
 
 **No `alloc()` in `src/`, and nothing that calls it**: `mutex_new`, `vec_new`,
 `map_new`, `str_new` and most of the stdlib's constructors do. Kept for the
-process: `_pt_keep`, or a word of data when a word will do. For a thread or a
-caller: `_pt_alloc`. `patra keeps nothing on alloc()'s heap`, a row of
-`tests/tcyr/patra_reset.tcyr`, runs most of patra and fails on the first byte.
+process: `_pt_keep`, or a word of data when a word will do; under a lock, if two
+threads can come to it first. For a thread or a caller: `_pt_alloc`.
+`patra keeps nothing on alloc()'s heap`, a row of `tests/tcyr/patra_reset.tcyr`,
+runs most of patra and fails on the first byte.
 
 That file is where a new kept block gets its own row. Its rows run in a process
 each, because the first call in a process is what fills a global, and a program

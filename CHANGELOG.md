@@ -29,6 +29,9 @@ memory (*Changed*).
   statements'. It leaves them as they are now. A fork child's call still frees them.
 - **`patra_init` called again lost about 46 KB at each call on Linux**: it installed a new TLS block, and the page slab
   and parse scratch the old one named went with it. Until the program starts a thread it goes on with the block it has.
+- **Two threads whose first `patra_open` came at the same moment could leave one handle without the page cache for good**:
+  each built the table that names a descriptor's database, and the later one's took the place of the earlier's. Its reads
+  went to the file and its writes emptied the cache; no answer was wrong. One thread builds it, with the cache's mutex held.
 
 ### Changed
 
@@ -40,19 +43,19 @@ memory (*Changed*).
   a handle whose pointer was in the heap that went cannot be closed any more, and a transaction left open on it keeps
   the file's lock.
 - patra claims one thread-local slot more, 14 of the 112.
-- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,610 lines, 499,609 B (was 11,542 and 496,188), with the same 14
+- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,618 lines, 500,021 B (was 11,542 and 496,188), with the same 14
   sidecar leaves. Demo 186,672 B DCE-on (the same), 319,488 B DCE-off (was 319,480). The benchmarks were not timed: the
   machine was shared.
 
-Rows: a new `tests/tcyr/patra_reset.tcyr`, 40 assertions, with a CI step of its own: a process a row, each run across
+Rows: a new `tests/tcyr/patra_reset.tcyr`, 41 assertions, with a CI step of its own: a process a row, each run across
 `alloc_reset()` and out of a scope, with 6 MB of the program's data planted over what was given back and compared
-afterwards. On 1.17.5 39 of the 40 fail. Each of the nine kept blocks put back by itself fails its own row.
+afterwards. On 1.17.5 40 of the 41 fail. Each of the nine kept blocks put back by itself fails its own row.
 Reported from cyrius (`2026-12-22-four-folds-keep-alloc-memory-across-alloc-reset`); its program ends now.
 
-Gates, all on 6.8.0: 2,739 / 2,739 · `patra_reset` 40 / 40 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms
+Gates, all on 6.8.0: 2,739 / 2,739 · `patra_reset` 41 / 41 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms
 16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` and on hardware
-(pi) 2,739 / 2,739, 40 / 40 and 24 / 24; macOS on hardware, both architectures (ecb, ach), 2,417 / 2,417, 40 / 40 and
-24 / 24; Windows on hardware (cass) 2,408 / 2,408, 396 / 396 (no fork there, so every row counts in one process) and
+(pi) 2,739 / 2,739, 41 / 41 and 24 / 24; macOS on hardware, both architectures (ecb, ach), 2,417 / 2,417, 41 / 41 and
+24 / 24; Windows on hardware (cass) 2,408 / 2,408, 402 / 402 (no fork there, so every row counts in one process) and
 24 / 24. Fuzz, libro and vidya pass on each but pi, where they were not run.
 
 ## [1.17.5] - 2026-12-22 — rows, tables and threads a killed or waiting statement could cost

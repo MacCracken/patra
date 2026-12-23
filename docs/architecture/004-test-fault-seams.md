@@ -58,9 +58,9 @@ The failure paths they reach cannot be reached any other way:
   BATCH paths need the sync of the *database's own fd* to fail mid-statement.
 - **A refused allocation.** `fl_alloc` refuses only when the kernel refuses
   memory (an mmap or arena failure); it does not consult `ALLOC_MAX`, which is
-  how the page-cache test makes `alloc()` refuse. The roadmap carried "a test
-  needs a way to make `fl_alloc` refuse" as the blocker on the `wal_rollback`
-  fix until v1.16.2.
+  how the page-cache test has a kept block refused (`_pt_keep` asks it; `alloc()`
+  until v1.17.6). The roadmap carried "a test needs a way to make `fl_alloc`
+  refuse" as the blocker on the `wal_rollback` fix until v1.16.2.
 
 ## Rules
 
