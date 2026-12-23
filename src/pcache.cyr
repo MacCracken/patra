@@ -12,11 +12,11 @@
 #    window evicts the slot at the probe start (no chaining, no unbounded probe).
 #  - COPY-OUT under the lock: a hit memcpys the slot into the CALLER's own
 #    buffer, so callers never hold a pointer INTO a slot. Slot buffers are
-#    alloc()'d ONCE at init and RETAINED for process life (never freed) —
-#    eviction overwrites a buffer in place, so a buffer pointer never dangles
-#    (no use-after-evict, no pins, no refcounts, no epochs). All cache buffers
-#    come from alloc() (bump, thread-safe), so the cache NEVER touches the
-#    non-thread-safe freelist (fl_alloc/_pt_alloc) at runtime.
+#    taken ONCE, at the first enable, and RETAINED for process life (never
+#    freed) — eviction overwrites a buffer in place, so a buffer pointer never
+#    dangles (no use-after-evict, no pins, no refcounts, no epochs). They are
+#    one block of file.cyr's _pt_keep (1.17.6; alloc()'s until then, which
+#    alloc_reset() took back), and nothing is allocated after it.
 #  - ONE global mutex (_pc_mtx, lib/sync.cyr) guards every cache touch. Readers
 #    contend only at page-fetch granularity (a probe + one 4KB memcpy), never
 #    during the row scan. Reader-vs-writer never contend here — flock excludes
@@ -24,7 +24,7 @@
 #    _pt_free — the cache allocates nothing at RUNTIME, so it never nests with
 #    the freelist mutex. The one-time pool allocation in _pc_alloc IS taken
 #    under _pc_mtx (v1.13.11, so two concurrent enables cannot observe a
-#    half-built pool); that nests _pc_mtx -> the bump allocator's own spinlock,
+#    half-built pool); that nests _pc_mtx -> the freelist's own spinlock,
 #    which is safe because nothing takes those two in the opposite order — the
 #    allocator never calls into patra.
 #  - PROBE-WITH-HOLES: _pc_evict zeroes a key mid-window, leaving a hole, so
@@ -54,9 +54,9 @@
 enum PcConst { PC_CAP = 1024; PC_PROBE_MAX = 8; }
 
 var _pc_on = 0;     # master switch: 0 = disabled (default), 1 = enabled
-var _pc_keys = 0;   # alloc(PC_CAP*8): page number per slot, 0 = empty
-var _pc_owns = 0;   # alloc(PC_CAP*8): owning database id per slot (1.14.0)
-var _pc_bufs = 0;   # alloc(PC_CAP*8): pointer to a PAGE_SIZE buffer per slot
+var _pc_keys = 0;   # PC_CAP words: page number per slot, 0 = empty
+var _pc_owns = 0;   # PC_CAP words: owning database id per slot (1.14.0)
+var _pc_bufs = 0;   # PC_CAP words: pointer to a PAGE_SIZE buffer per slot
 var _pc_mtx = 0;    # &_pc_mtx_cell once patra_init has run (file.cyr _pt_alloc_mtx says why)
 var _pc_mtx_cell = 0;
 
@@ -107,21 +107,19 @@ var _pc_reg_id = 0;
 var _pc_reg_gen = 0;
 var _pc_reg_path = 0;
 
-# 1.16.0: both allocations are checked, and nothing is published unless both
-# succeed. They were not, so a refused alloc() stored through null on the first
-# patra_open of the process — with the cache off, since every open registers.
-# Unbuilt, the registry leaves every fd unregistered, which the cache already
-# treats as safe (no reads, evictions fail open).
+# 1.16.0: the allocation is checked, and nothing is published unless it
+# succeeds. It was not, so a refusal stored through null on the first patra_open
+# of the process — with the cache off, since every open registers. Unbuilt, the
+# registry leaves every fd unregistered, which the cache already treats as safe
+# (no reads, evictions fail open).
+# 1.17.6: one kept block for the four tables (file.cyr _pt_keep).
 fn _pc_reg_init(): i64 {
     if (_pc_reg_fd != 0) { return PATRA_OK; }
-    var f = alloc(PCR_MAX * 8);
-    var d = alloc(PCR_MAX * 8);
-    var g = alloc(PCR_MAX * 8);
-    var h = alloc(PCR_MAX * 8);
+    var f = _pt_keep(PCR_MAX * 32);
     if (f == 0) { return PATRA_ERR_IO; }
-    if (d == 0) { return PATRA_ERR_IO; }
-    if (g == 0) { return PATRA_ERR_IO; }
-    if (h == 0) { return PATRA_ERR_IO; }
+    var d = f + PCR_MAX * 8;
+    var g = d + PCR_MAX * 8;
+    var h = g + PCR_MAX * 8;
     for (var i = 0; i < PCR_MAX; i = i + 1) {
         store64(f + i * 8, 0 - 1);
         store64(d + i * 8, 0);
@@ -236,15 +234,14 @@ fn _pc_init(): i64 {
     return 0;
 }
 
-# Lazily allocate the slot metadata + 1024 PAGE_SIZE buffers (4MB), once. alloc()
-# (bump, thread-safe, never freed) gives stable buffer addresses for the process
-# lifetime, so the cache never touches the freelist at runtime.
+# Lazily allocate the slot metadata + 1024 PAGE_SIZE buffers (4MB), once: one
+# kept block (1.17.6, file.cyr _pt_keep), so the buffers' addresses hold for the
+# life of the process.
 #
-# Returns PATRA_OK, or PATRA_ERR_IO when alloc() refuses any of the 1,027
-# allocations (1.16.0). None was checked, so a refusal was a store through null
-# rather than an error from patra_cache_enable. On failure nothing is published,
-# so the cache stays unbuilt and off and a later enable starts over; what the
-# bump allocator already handed out is not reclaimable and is left behind.
+# Returns PATRA_OK, or PATRA_ERR_IO when the block is refused (1.16.0: the
+# allocations were not checked, so a refusal was a store through null rather
+# than an error from patra_cache_enable). On failure nothing is published, so
+# the cache stays unbuilt and off and a later enable starts over.
 fn _pc_alloc(): i64 {
     if (_pc_keys != 0) { return PATRA_OK; }
     # Build both tables COMPLETELY, then publish — and publish `_pc_keys` LAST,
@@ -255,23 +252,16 @@ fn _pc_alloc(): i64 {
     # base. Callers should hold `_pc_mtx` (patra_cache_enable does); this
     # ordering makes the function correct even standalone, which matters on the
     # agnos build where mutex_lock is a no-op.
-    var keys = alloc(PC_CAP * 8);
+    var keys = _pt_keep(PC_CAP * (24 + PAGE_SIZE));
     if (keys == 0) { return PATRA_ERR_IO; }
-    var owns = alloc(PC_CAP * 8);
-    if (owns == 0) { return PATRA_ERR_IO; }
-    var bufs = alloc(PC_CAP * 8);
-    if (bufs == 0) { return PATRA_ERR_IO; }
-    var i = 0;
-    var failed = 0;
-    while (i < PC_CAP) {
-        var pb = alloc(PAGE_SIZE);
-        if (pb == 0) { failed = 1; i = PC_CAP; continue; }
+    var owns = keys + PC_CAP * 8;
+    var bufs = owns + PC_CAP * 8;
+    var pages = bufs + PC_CAP * 8;
+    for (var i = 0; i < PC_CAP; i = i + 1) {
         store64(keys + i * 8, 0);
         store64(owns + i * 8, 0);
-        store64(bufs + i * 8, pb);
-        i = i + 1;
+        store64(bufs + i * 8, pages + i * PAGE_SIZE);
     }
-    if (failed != 0) { return PATRA_ERR_IO; }
     _pc_bufs = bufs;
     _pc_owns = owns;
     _pc_keys = keys;
