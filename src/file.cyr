@@ -763,9 +763,9 @@ fn _pt_free(p): i64 {
 # which cyrius's own lib/io.cyr keeps such a block in, answers 0 there).
 #
 # Not _pt_alloc: a test that arms the seam above means a statement's allocations,
-# and the pool is taken with _pc_mtx held, which must not nest with
-# _pt_alloc_mtx. fl_alloc has a lock of its own. ALLOC_MAX bounds a block, as it
-# did alloc()'s, and a test that lowers it refuses one.
+# and the registry and the pool are taken with _pc_mtx held, which must not nest
+# with _pt_alloc_mtx. fl_alloc has a lock of its own. ALLOC_MAX bounds a block,
+# as it did alloc()'s, and a test that lowers it refuses one.
 # (issue 2026-12-22, from cyrius; docs/architecture/007-memory-kept-across-alloc-reset.md)
 fn _pt_keep(n): i64 {
     if (n > ALLOC_MAX) { return 0; }

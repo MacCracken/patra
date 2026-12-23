@@ -8303,9 +8303,9 @@ fn test_identifier_length() {
 # _pc_alloc built the opt-in cache's three tables and 1,024 page buffers with
 # alloc() and checked none of them, so a refusal stored through null instead
 # of failing patra_cache_enable; _pc_reg_init, run by every patra_open, had
-# the same two unchecked allocs. alloc() refuses anything over ALLOC_MAX, so
-# the test lowers that cap around one call, on a pool / registry made to look
-# unbuilt, and puts everything back afterwards.
+# the same two unchecked allocs. A kept block (file.cyr _pt_keep) is refused past
+# ALLOC_MAX, as alloc()'s was, so the test lowers that cap around one call, on a
+# pool / registry made to look unbuilt, and puts everything back afterwards.
 fn test_pcache_alloc_refused() {
     test_group("a refused page-cache allocation is an error, not a store through null (1.16.0)");
     var keys0 = _pc_keys;

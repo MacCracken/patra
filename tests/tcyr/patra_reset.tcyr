@@ -183,6 +183,26 @@ fn _p_init_beside_a_holder(): i64 {
     return 0;
 }
 
+# Both threads of a connection-per-thread program can be in their first
+# patra_open: whoever has the lock takes the registry, and nobody before that.
+fn _registrar(arg): i64 { return pc_register(4000, 4242, "a.patra"); }
+
+fn _p_one_registry(): i64 {
+    _init();
+    mutex_lock(_pc_mtx);
+    var th = thread_create(&_registrar, 0);
+    assert(th != 0, "premise: a thread");
+    # 2 is a held lock somebody waits for (lib/sync.cyr), on every target here.
+    for (var ms = 0; ms < 60000 && atomic_load(_pc_mtx) != 2; ms = ms + 1) { sleep_ms(1); }
+    assert_eq(atomic_load(_pc_mtx), 2, "premise: which waits for the page cache's mutex");
+    assert_eq(_pc_reg_fd, 0, "and has taken no registry of its own before it");
+    mutex_unlock(_pc_mtx);
+    thread_join(th);
+    assert_eq(_pc_dbid(4000), 4242, "the descriptor is registered in the one there is");
+    pc_unregister(4000);
+    return 0;
+}
+
 #ifndef CYRIUS_TARGET_WIN
 # A child forked while another thread of its parent was in a statement.
 fn _p_init_in_a_fork_child(): i64 {
@@ -639,6 +659,7 @@ fn main() {
     # Last: a process that has started a thread opens no scope (alloc_push), and
     # on Windows the rows share one.
     _row1(&_p_init_beside_a_holder, "patra_init frees no lock another thread holds");
+    _row1(&_p_one_registry, "two first opens at once take one registry");
     return assert_summary();
 }
 

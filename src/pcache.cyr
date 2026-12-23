@@ -22,11 +22,11 @@
 #    during the row scan. Reader-vs-writer never contend here — flock excludes
 #    them on the file. LOCK-ORDER: _pc_mtx is NEVER held across _pt_alloc /
 #    _pt_free — the cache allocates nothing at RUNTIME, so it never nests with
-#    the freelist mutex. The one-time pool allocation in _pc_alloc IS taken
-#    under _pc_mtx (v1.13.11, so two concurrent enables cannot observe a
-#    half-built pool); that nests _pc_mtx -> the freelist's own spinlock,
-#    which is safe because nothing takes those two in the opposite order — the
-#    allocator never calls into patra.
+#    the freelist mutex. The two one-time blocks, the pool (_pc_alloc, v1.13.11)
+#    and the registry (_pc_reg_init, 1.17.6), ARE taken under _pc_mtx, so two
+#    threads cannot each build one; that nests _pc_mtx -> the freelist's own
+#    spinlock, which is safe because nothing takes those two in the opposite
+#    order — the allocator never calls into patra.
 #  - PROBE-WITH-HOLES: _pc_evict zeroes a key mid-window, leaving a hole, so
 #    _pc_get / _pc_put must NOT stop probing at the first empty slot — they
 #    always scan the full PC_PROBE_MAX window. (Stopping early would miss a key
@@ -112,7 +112,10 @@ var _pc_reg_path = 0;
 # of the process — with the cache off, since every open registers. Unbuilt, the
 # registry leaves every fd unregistered, which the cache already treats as safe
 # (no reads, evictions fail open).
-# 1.17.6: one kept block for the four tables (file.cyr _pt_keep).
+# 1.17.6: one kept block for the four tables (file.cyr _pt_keep), and the caller
+# holds _pc_mtx. Two threads whose first patra_open came at once each built one
+# before it: the later took the place of the earlier, whose handle had just been
+# registered there and went without the cache for good.
 fn _pc_reg_init(): i64 {
     if (_pc_reg_fd != 0) { return PATRA_OK; }
     var f = _pt_keep(PCR_MAX * 32);
@@ -129,6 +132,8 @@ fn _pc_reg_init(): i64 {
     _pc_reg_path = h;
     _pc_reg_gen = g;
     _pc_reg_id = d;
+    # Filled before it is named: _pc_dbid reads the table without the lock.
+    atomic_fence();
     _pc_reg_fd = f;
     return PATRA_OK;
 }
@@ -148,7 +153,6 @@ fn _pc_path_hash(path): i64 {
 # when the handle must go without the cache: no id, a full registry, or an id
 # another path already holds (see above).
 fn pc_register(fd, dbid, path): i64 {
-    if (_pc_reg_init() != PATRA_OK) { return 0; }
     if (fd < 0) { return 0; }
     if (dbid == 0) { return 0; }
     var ph = _pc_path_hash(path);
@@ -156,6 +160,10 @@ fn pc_register(fd, dbid, path): i64 {
     # connection-per-thread model, so registering and unregistering race each
     # other and race _pc_dbid on the read path.
     mutex_lock(_pc_mtx);
+    if (_pc_reg_init() != PATRA_OK) {
+        mutex_unlock(_pc_mtx);
+        return 0;
+    }
     # One entry per fd: reuse this fd's, else the first free one. _pc_dbid
     # returns the FIRST match, so a duplicate would hide the newer identity —
     # one missed unregister away from handing a new database a closed one's id.
