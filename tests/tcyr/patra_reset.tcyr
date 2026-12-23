@@ -206,6 +206,97 @@ fn _p_init_in_a_fork_child(): i64 {
 }
 #endif
 
+# ── The reserved pages and the page of zeros ─────────────
+
+var _fd = 0 - 1;
+var _hdr = 0;
+
+fn _raw_open(): i64 {
+    xunlink(_rpath);
+    _fd = _pt_file_create(_rpath);
+    assert(_fd >= 0, "premise: a file");
+    _hdr = fl_alloc(PAGE_SIZE);
+    assert_eq(patra_hdr_read(_fd, _hdr), PATRA_OK, "premise: its header");
+    return 0;
+}
+
+fn _raw_close(): i64 {
+    sys_close(_fd);
+    fl_free(_hdr);
+    xunlink(_rpath);
+    return 0;
+}
+
+# Every page buffer refused, from here to _seam_off.
+fn _seam_on(): i64 {
+    _pt_alloc_fail_hits = 0;
+    _pt_alloc_fail_skip = 0;
+    _pt_alloc_fail_once = 0;
+    _pt_alloc_fail_pages = 1;
+    _pt_alloc_fail_on = 1;
+    return 0;
+}
+
+fn _seam_off(): i64 {
+    _pt_alloc_fail_on = 0;
+    _pt_alloc_fail_pages = 0;
+    assert(_pt_alloc_fail_hits > 0, "premise: a page buffer was refused");
+    return 0;
+}
+
+fn _s_zero_page(): i64 {
+    _raw_open();
+    var pg = page_alloc(_fd, _hdr);
+    assert_eq(pg, 1, "the file grows by a page");
+    var b = fl_alloc(PAGE_SIZE);
+    assert_eq(page_read(_fd, pg, b), PATRA_OK, "which reads");
+    var dirt = 0;
+    for (var i = 0; i < PAGE_SIZE; i = i + 8) { if (load64(b + i) != 0) { dirt = dirt + 1; } }
+    assert_eq(dirt, 0, "as zeros, none of the program's words in the file");
+    fl_free(b);
+    _raw_close();
+    return 0;
+}
+
+fn _s_spare_free(): i64 {
+    _raw_open();
+    var pg = page_alloc(_fd, _hdr);
+    _seam_on();
+    assert_eq(page_free(_fd, _hdr, pg), PATRA_OK, "a page is freed though no buffer can be had");
+    _seam_off();
+    assert_eq(load64(_hdr + HDR_FREEHEAD), pg, "and is first on the free list");
+    assert_eq(_pt_spare_free_busy, 0, "the reserved page is given back");
+    _raw_close();
+    return 0;
+}
+
+fn _s_spare_scratch(): i64 {
+    _seam_on();
+    var b = _pt_scratch_page();
+    _seam_off();
+    assert(b != 0, "a failure path has its page though no buffer can be had");
+    _pt_zero(b, PAGE_SIZE);
+    _pt_scratch_free(b);
+    assert_eq(_pt_spare_scratch_busy, 0, "and gives it back");
+    return 0;
+}
+
+fn _s_bt_spare(): i64 {
+    _raw_open();
+    var root = btree_create(_fd, _hdr);
+    for (var k = 1; k < 201; k = k + 1) { btree_insert(_fd, _hdr, root, k, k * 10); }
+    var out[16];
+    assert_eq(btree_search(_fd, _hdr, root, 150, &out, 2), 1, "premise: an entry, in a tree of two levels");
+    _seam_on();
+    assert_eq(btree_remove_ref(_fd, _hdr, root, 150, 1500), 1, "it is taken out though no buffer can be had");
+    _seam_off();
+    assert_eq(btree_search(_fd, _hdr, root, 150, &out, 2), 1, "its slot stays, as a delete leaves it");
+    assert_eq(load64(&out), 0 - 1, "and names no row");
+    assert_eq(btree_search(_fd, _hdr, root, 151, &out, 2), 1, "its neighbour is not");
+    _raw_close();
+    return 0;
+}
+
 fn main() {
     _row(&_init, &_s_alloc_lock, "the allocator's mutex");
     _row(&_init, &_s_stmt_lock, "the statement mutex");
@@ -213,6 +304,10 @@ fn main() {
     #ifndef CYRIUS_TARGET_WIN
     _row1(&_p_init_in_a_fork_child, "a fork child, where nobody can give a lock back");
     #endif
+    _row(&_init, &_s_zero_page, "the page of zeros a file grows by");
+    _row(&_init, &_s_spare_free, "the page reserved for freeing one");
+    _row(&_init, &_s_spare_scratch, "the page reserved for a failure path");
+    _row(&_init, &_s_bt_spare, "the pages reserved for an index walk");
     # Last: a process that has started a thread opens no scope (alloc_push), and
     # on Windows the rows share one.
     _row1(&_p_init_beside_a_holder, "patra_init frees no lock another thread holds");

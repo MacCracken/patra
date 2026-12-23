@@ -209,25 +209,22 @@ fn patra_init(): i64 {
     # a consumer that skipped patra_init no longer gets that far (1.16.1:
     # patra_open refuses).
     var wr = wal_slots_init();
-    # 1.16.2: the reserved failure-path pages (file.cyr _pt_spare_free,
-    # btree.cyr _bt_spare).
-    if (_pt_spare_free == 0) { _pt_spare_free = alloc(PAGE_SIZE); }
-    if (_pt_spare_scratch == 0) { _pt_spare_scratch = alloc(PAGE_SIZE); }
-    if (_bt_spare == 0) { _bt_spare = alloc(PAGE_SIZE * BT_MAX_DEPTH); }
-    # 1.17.1: the page of zeros page_alloc extends the file with.
+    # One block, kept (1.17.6, file.cyr _pt_keep): the page of zeros page_alloc
+    # extends the file with (1.17.1), and the reserved failure-path pages
+    # (1.16.2, file.cyr _pt_spare_free and _pt_spare_scratch, btree.cyr
+    # _bt_spare).
     if (_pt_zero_page == 0) {
-        var zp = alloc(PAGE_SIZE);
-        if (zp != 0) { _pt_zero(zp, PAGE_SIZE); }
-        _pt_zero_page = zp;
+        var kp = _pt_keep(PAGE_SIZE * (3 + BT_MAX_DEPTH));
+        if (kp != 0) {
+            _pt_zero(kp, PAGE_SIZE);
+            _pt_spare_free = kp + PAGE_SIZE;
+            _pt_spare_scratch = kp + PAGE_SIZE * 2;
+            _bt_spare = kp + PAGE_SIZE * 3;
+            _pt_zero_page = kp;
+        }
     }
 
-    var ok = 1;
-    if (wr != 0) { ok = 0; }
-    if (_pt_spare_free == 0) { ok = 0; }
-    if (_pt_spare_scratch == 0) { ok = 0; }
-    if (_bt_spare == 0) { ok = 0; }
-    if (_pt_zero_page == 0) { ok = 0; }
-    if (ok == 0) {
+    if (wr != 0 || _pt_zero_page == 0) {
         _pt_err("patra: patra_init failed: allocation refused");
         return PATRA_ERR_IO;
     }
