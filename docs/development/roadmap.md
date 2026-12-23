@@ -1,6 +1,6 @@
 # Patra Development Roadmap
 
-> **Last refreshed**: 2026-12-22 (v1.17.5)
+> **Last refreshed**: 2026-12-23 (v1.17.6)
 >
 > Thin **backlog index**, **forward-looking only**. Nothing shipped belongs here —
 > per-release detail lives in [`../../CHANGELOG.md`](../../CHANGELOG.md), the
@@ -8,12 +8,12 @@
 > in [`state.md`](state.md). Open consumer requests live one-file-each in
 > [`requests/`](requests/); upstream cyrius bugs in [`issues/`](issues/).
 
-> **Current**: **v1.17.5**, cyrius pin **6.8.0**, zero `[deps.*]` git blocks.
-> Gates green: **2739 tests** (+ 6 raw-include, + 24 in the no-`patra_init`
-> process, + 16 on the agnos arms), **9/9 fuzz**, 46 benchmarks, lint 0-warn, fmt clean, libro 15/15,
+> **Current**: **v1.17.6**, cyrius pin **6.8.0**, zero `[deps.*]` git blocks.
+> Gates green: **2739 tests** (+ 40 across `alloc_reset()`, + 6 raw-include, + 24 in the
+> no-`patra_init` process, + 16 on the agnos arms), **9/9 fuzz**, 46 benchmarks, lint 0-warn, fmt clean, libro 15/15,
 > vidya 19/19, `dist/` in sync (**14** sidecar leaves), no raw syscalls or
 > numeric open flags, no bare `/tmp` literal, no dangling doc links. Binary
-> **186,672 B** DCE-on / 319,480 B DCE-off.
+> **186,672 B** DCE-on / 319,488 B DCE-off.
 >
 > **No consumer-filed item is open**, and nothing patra filed upstream is. What
 > remains is below, each item with its trigger: patra's own open items, the
@@ -44,6 +44,10 @@ resolved in agnos **1.57.7** and archived there
 
 ### Recently shipped
 
+- **v1.17.6** — patra keeps nothing on `alloc()`'s heap, so a program may call
+  `alloc_reset()`, or have opened an `alloc_push` scope, and go on
+  ([note 007](../architecture/007-memory-kept-across-alloc-reset.md)); `patra_init`
+  called again frees no lock and loses no scratch. Reported from cyrius. CHANGELOG [1.17.6].
 - **v1.17.5** — a second reading of all twelve modules: an index never holds fewer
   entries than a key has rows, and `UPDATE` / `DELETE` check the rows they plan on
   (a kill, then an ordinary statement, lost a row to every lookup); the free list
@@ -281,10 +285,10 @@ Windows under wine on the verification host, 2,108 / 2,108 and 24 / 24. v1.17.1
 | Target | Built | Run | Flush | Writers serialized | WAL recovery (open and every statement) | `O_NOFOLLOW` |
 |---|---|---|---|---|---|---|
 | Linux x86_64 | CI | CI, full suite | fdatasync | yes (blocking `flock`) | yes | enforced |
-| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6): 2,075 / 2,075, 18 / 18; under `qemu-aarch64` (1.17.0, the 6.7.18 pin): the suite 2,224 / 2,224, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.1) 2,497 / 2,497, 24 / 24, 8/8 fuzz; (1.17.3, the 6.7.21 pin) 2,502 / 2,502, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.4, the 6.8.0 pin) 2,534 / 2,534, 24 / 24, 8/8 fuzz, 3/3 programs; there and on pi (1.17.5, the same pin) 2,739 / 2,739, 24 / 24, 9/9 fuzz, 3/3 programs | fdatasync | yes | yes | enforced |
-| macOS x86_64 / arm64 | by hand (`CYRIUS_MACHO=1` / `CYRIUS_MACHO_ARM=1` to `cycc` / `cycc_aarch64`) | on ach and ecb: the suite at 1.16.4 (cyrius 6.7.14 release tree), 1,566 / 1,567, one fixture row; every harness at 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,675 / 1,675, the no-`patra_init` test, raw-include, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.5 (the 6.8.0 pin): 2,417 / 2,417, 24 / 24, raw-include, 9/9 fuzz, 3/3 programs, on both | fdatasync (BSD 187) | yes (BSD `flock`) | yes | enforced |
+| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6): 2,075 / 2,075, 18 / 18; under `qemu-aarch64` (1.17.0, the 6.7.18 pin): the suite 2,224 / 2,224, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.1) 2,497 / 2,497, 24 / 24, 8/8 fuzz; (1.17.3, the 6.7.21 pin) 2,502 / 2,502, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.4, the 6.8.0 pin) 2,534 / 2,534, 24 / 24, 8/8 fuzz, 3/3 programs; there and on pi (1.17.5, the same pin) 2,739 / 2,739, 24 / 24, 9/9 fuzz, 3/3 programs; 1.17.6 the same under `qemu-aarch64` and `patra_reset` 40 / 40, both suites and the no-`patra_init` test on pi | fdatasync | yes | yes | enforced |
+| macOS x86_64 / arm64 | by hand (`CYRIUS_MACHO=1` / `CYRIUS_MACHO_ARM=1` to `cycc` / `cycc_aarch64`) | on ach and ecb: the suite at 1.16.4 (cyrius 6.7.14 release tree), 1,566 / 1,567, one fixture row; every harness at 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,675 / 1,675, the no-`patra_init` test, raw-include, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.5 (the 6.8.0 pin): 2,417 / 2,417, 24 / 24, raw-include, 9/9 fuzz, 3/3 programs, on both; 1.17.6 the same, and `patra_reset` 40 / 40 | fdatasync (BSD 187) | yes (BSD `flock`) | yes | enforced |
 | agnos x86_64 | CI (`--agnos`, the demo, 1.17.3) | **not run**; patra's agnos arms run in CI compiled for Linux (1.17.3) | fsync#115 of the one file, built by cyrius ≥ 6.7.22 on agnos ≥ 1.57.18; whole-filesystem sync before either | yes on agnos ≥ 1.57.7 (`flock`#59 waits); ⚠ **no** before | yes | bridged to `AO_NOFOLLOW` (cyrius 6.6.4) |
-| Windows (PE) | by hand (`--win`) | the suite on cass: 1.16.3 built by cyrius 6.7.12, 1,556 / 1,565; 1.16.4 built by the cyrius 6.7.14 release tree, 1,565 / 1,565; 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,672 / 1,672, the no-`patra_init` test 18 / 18, raw-include 6 / 6, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.3 (the 6.7.21 pin): 2,334 / 2,334, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.4 (the 6.8.0 pin) under wine only: 2,366 / 2,366, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.5 (the same pin), on cass and under wine: 2,408 / 2,408, 24 / 24, raw-include 6 / 6, 9/9 fuzz, 3/3 programs | `FlushFileBuffers` (cyrius 6.6.9) | ⛔ **no** before cyrius 6.7.12; from 6.7.12 `LockFileEx`, ⚠ but before 6.7.13 a waiting handle can write mid-transaction | ⛔ **never** before cyrius 6.7.12; yes from 6.7.12 | enforced (cyrius 6.6.9) |
+| Windows (PE) | by hand (`--win`) | the suite on cass: 1.16.3 built by cyrius 6.7.12, 1,556 / 1,565; 1.16.4 built by the cyrius 6.7.14 release tree, 1,565 / 1,565; 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,672 / 1,672, the no-`patra_init` test 18 / 18, raw-include 6 / 6, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.3 (the 6.7.21 pin): 2,334 / 2,334, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.4 (the 6.8.0 pin) under wine only: 2,366 / 2,366, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.5 (the same pin), on cass and under wine: 2,408 / 2,408, 24 / 24, raw-include 6 / 6, 9/9 fuzz, 3/3 programs; 1.17.6 the same on cass, and `patra_reset` 396 / 396 | `FlushFileBuffers` (cyrius 6.6.9) | ⛔ **no** before cyrius 6.7.12; from 6.7.12 `LockFileEx`, ⚠ but before 6.7.13 a waiting handle can write mid-transaction | ⛔ **never** before cyrius 6.7.12; yes from 6.7.12 | enforced (cyrius 6.6.9) |
 
 Two notes apply across the table. **Recovery replays a WAL only while the
 replaying process holds `LOCK_EX`** — the flock call returned 0 — because only

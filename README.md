@@ -136,7 +136,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.17.5"
+tag = "1.17.6"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",

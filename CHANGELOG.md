@@ -5,6 +5,56 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.6] - 2026-12-23 — patra goes on after `alloc_reset()`, and leaves the program's memory alone
+
+`alloc_reset()` gives a program every byte `alloc()` ever handed out, and the reset of an allocation scope (`alloc_push`)
+gives it what was taken in the scope. patra kept fourteen pointers into that heap in its globals. No call, SQL or file
+format changes: a consumer re-vendors, and that is all. A program that never resets its heap sees no difference but the
+memory (*Changed*).
+
+### Fixed
+
+- **After `alloc_reset()` the next statement never returned.** patra's three mutexes were cells on `alloc()`'s heap; the
+  program's next bytes there read as a lock somebody held. It was so with `patra_init` called again, too, which made two
+  of the three anew. They are words of patra's own data now.
+- **The program's data was written into the database.** A file grows by a page of zeros that `patra_init` set aside; after
+  a reset that page was the program's, and so were its bytes in the file.
+- **patra wrote into the program's data.** A statement short of memory freed a page, or walked an index, in pages
+  reserved for that; an open wrote its descriptor into a table; both were the program's by then.
+- **With the page cache on (`patra_cache_enable(1)`), the first page read after a reset crashed**: the addresses of the
+  cache's pages were the program's bytes.
+- **The same out of an allocation scope** that was open when `patra_init`, the first `patra_open` or the first
+  `patra_cache_enable(1)` ran.
+- **`patra_init` called again put a free lock in the place of one another thread held**, the allocator's or the
+  statements'. It leaves them as they are now. A fork child's call still frees them.
+- **`patra_init` called again lost about 46 KB at each call on Linux**: it installed a new TLS block, and the page slab
+  and parse scratch the old one named went with it. Until the program starts a thread it goes on with the block it has.
+
+### Changed
+
+- **Nothing patra keeps is on `alloc()`'s heap.** `patra_init` took 53,272 bytes of it, the first open 8,192 and the first
+  `patra_cache_enable(1)` 4,218,880, all of which counted in `alloc_used()`. They are freelist blocks now, one each. A
+  hundred rounds of a database and an `alloc_reset()` leave the process's mappings and its size where they were.
+- **What a reset leaves the program to do** (README, architecture note 007): close a handle before losing its pointer,
+  and bind text again. A handle, a prepared statement, a result set and an open transaction are good across a reset, but
+  a handle whose pointer was in the heap that went cannot be closed any more, and a transaction left open on it keeps
+  the file's lock.
+- patra claims one thread-local slot more, 14 of the 112.
+- cyrius pin 6.8.0, unchanged. `dist/patra.cyr` is 11,610 lines, 499,609 B (was 11,542 and 496,188), with the same 14
+  sidecar leaves. Demo 186,672 B DCE-on (the same), 319,488 B DCE-off (was 319,480). The benchmarks were not timed: the
+  machine was shared.
+
+Rows: a new `tests/tcyr/patra_reset.tcyr`, 40 assertions, with a CI step of its own: a process a row, each run across
+`alloc_reset()` and out of a scope, with 6 MB of the program's data planted over what was given back and compared
+afterwards. On 1.17.5 39 of the 40 fail. Each of the nine kept blocks put back by itself fails its own row.
+Reported from cyrius (`2026-12-22-four-folds-keep-alloc-memory-across-alloc-reset`); its program ends now.
+
+Gates, all on 6.8.0: 2,739 / 2,739 · `patra_reset` 40 / 40 · `patra_uninit` 24 / 24 · raw-include 6 / 6 · the agnos arms
+16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. aarch64 under `qemu-aarch64` and on hardware
+(pi) 2,739 / 2,739, 40 / 40 and 24 / 24; macOS on hardware, both architectures (ecb, ach), 2,417 / 2,417, 40 / 40 and
+24 / 24; Windows on hardware (cass) 2,408 / 2,408, 396 / 396 (no fork there, so every row counts in one process) and
+24 / 24. Fuzz, libro and vidya pass on each but pi, where they were not run.
+
 ## [1.17.5] - 2026-12-22 — rows, tables and threads a killed or waiting statement could cost
 
 The whole of `src/` read again after 1.17.4, and every defect it turned up fixed. None came with 1.17.4 or with cyrius
