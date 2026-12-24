@@ -5,6 +5,51 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.7] - 2026-12-24 — patra_init refuses when too few thread-local slots are left for it; cyrius 6.8.2
+
+A process has 112 thread-local slots that libraries claim (`thread_local_alloc`), and nothing gives one back. patra claims
+14. No call, SQL or file format changes: a consumer re-vendors, and that is all. A program whose other libraries leave
+patra 13 or more sees no difference.
+
+### Fixed
+
+- **With 12 or fewer slots left, patra read and wrote a word that was not its own.** `thread_local_alloc()` answers -1 when
+  none is left. patra tested that for the last of its 14 only, and used the others as they came: slot -1 is the word before
+  the thread's block. On Linux `patra_init` crashed with none or one left. Elsewhere, and with a few more, it answered
+  `PATRA_OK`, and patra kept several values in that one word: a crash at a later call, or whatever it held read as patra's.
+  From cyrius 6.8.3 on the stdlib ends the whole program for such a slot, with exit code 70.
+  `patra_init` now claims its slots first of all, and when it did not get the 13 it needs it says so in the log
+  (`patra: patra_init failed: too few thread-local slots left`), answers `PATRA_ERR_IO`, and leaves `patra_initialized()` at
+  0. `patra_open` refuses from then on, and the program goes on. Such a call has not touched the thread's block: what the
+  program's other libraries keep in their slots is as they left it. Slots are claimed once in a process, so a second
+  `patra_init` is refused too. Without the 14th patra works as before.
+- **`patra_thread_release()` does nothing until a `patra_init` has had its slots and its block.** It is the one public call
+  that reads a slot without a handle.
+
+### Changed
+
+- cyrius pin 6.8.0 → **6.8.2**. No source line changed for the move. `cyrius.lock` holds 35 files
+  (`lib/syscalls_riscv64_linux.cyr` is new in the closure, 23 of the other 34 changed); the folded sakshi is 2.7.3 (was
+  2.7.1).
+- `dist/patra.cyr` is 11,635 lines, 501,063 B (was 11,618 and 500,021), with the same 14 sidecar leaves. Demo 186,736 B
+  DCE-on, 319,552 B DCE-off; 1.17.6 built by 6.8.2 is 186,672 and 319,488, as it was by 6.8.0. The benchmarks were not
+  compared: the machine was shared.
+
+Rows: a new `tests/tcyr/patra_slots.tcyr`, 8 assertions, with a CI step of its own: a process a row, with 0, 1, 5, 12, 13
+and 14 slots left, with 5 left and a value of the program's own in the thread's block, and with the block refused once. On
+1.17.6 the five with too few left fail on Linux and macOS, and on Windows, where the rows share a process, the first of them
+ends it. The one with the block refused passes there: it is for the new order, in which `patra_thread_release` crashes if it
+asks what it asked before. Asking for the 12th slot or the 14th in place of the 13th fails a row, and so, on Linux, does
+claiming after the block is installed. The eight pass against the `lib/` of cyrius 6.8.3 as it stood on this day, too, where
+four of them end 1.17.6 with exit code 70.
+
+Gates, all on 6.8.2: 2,739 / 2,739 · `patra_slots` 8 / 8 · `patra_reset` 41 / 41 · `patra_uninit` 24 / 24 · raw-include
+6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. The five test files under
+`qemu-aarch64` and on hardware, aarch64 (pi) and, new here, riscv64 (rv): the same counts. On pi the suite's scratch files
+were in memory, not on its card, which syncs too slowly. On macOS, both architectures (ecb, ach), 2,417 / 2,417, and the
+other four the same. On Windows (cass) 2,408 / 2,408, `patra_slots` 136 / 136 and `patra_reset` 402 / 402 (no fork there, so
+every row counts in one process), 24 / 24 and 6 / 6. Fuzz, libro and vidya were run on Linux x86_64 only.
+
 ## [1.17.6] - 2026-12-23 — patra goes on after `alloc_reset()`, and leaves the program's memory alone
 
 `alloc_reset()` gives a program every byte `alloc()` ever handed out, and the reset of an allocation scope (`alloc_push`)
