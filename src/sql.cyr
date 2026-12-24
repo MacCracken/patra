@@ -194,9 +194,8 @@ enum WhLim { WH_MAX = 32; }
 # PER-THREAD: each thread's token array, ntoks, and 4096-byte parse-result
 # buffer live in its own TLS slots (lib/thread_local.cyr; main/foreign thread
 # inits via thread_local_init in patra_init, worker threads inherit a block
-# via CLONE_SETTLS). TLS slot map (one 16-slot namespace across patra):
+# via CLONE_SETTLS). Of the slots patra claims (file.cyr _patra_tls_ensure):
 #   0 = token array ptr   1 = parse-result buffer ptr   2 = ntoks
-#   (3, 4 reserved for the page slab — file.cyr)
 # Accessors: _stoks()/_spr()/_sntoks() read; _set_sntoks() writes ntoks.
 # _sql_ensure() lazily allocates this thread's buffers on first use.
 

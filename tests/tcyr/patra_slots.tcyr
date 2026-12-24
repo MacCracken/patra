@@ -1,0 +1,181 @@
+# patra_slots.tcyr -- patra_init refuses when the process has too few
+# thread-local slots left for it (1.17.7)
+#
+# A process has 112 to claim, whoever claims them, and thread_local_alloc answers
+# -1 when none is left. patra claims 14 and can do without the last. Until 1.17.7
+# it looked at no other: with twelve or fewer left patra_init crashed, or answered
+# PATRA_OK, and patra kept the rest of its state in slot -1, the word before the
+# thread's block. From cyrius 6.8.3 on the stdlib ends the program for that, with
+# exit code 70.
+#
+# patra_init claims them before it touches the thread's block, so a call that is
+# refused leaves the block as it was, or the thread without one (_own_block,
+# _too_few), and one whose block is refused has its slots already (_no_block).
+#
+# A row leaves patra so many slots. Each runs in a process of its own (sys_fork):
+# the slots are claimed once in a process, and without the repair a row may end
+# it, which here is one red row, named. Windows has no fork, so there they run one
+# after another in this process, made to look as if nobody had claimed a slot yet
+# (_virgin).
+
+include "src/lib.cyr"
+include "lib/assert.cyr"
+include "tests/scratch_path.cyr"
+
+var _spath = _scr("/tmp/patra_slots_test.patra");
+
+# ── Running a row ────────────────────
+
+# The program's other libraries take every slot but `n`.
+fn _leave(n): i64 {
+    var s = thread_local_alloc();
+    while (s >= 0 && s < TLOCAL_MAX_SLOTS - 1 - n) { s = thread_local_alloc(); }
+    assert_eq(s, TLOCAL_MAX_SLOTS - 1 - n, "premise: so many are left");
+    return 0;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# 0 when the row passed in its process; the number of its failures or the code it
+# was ended with, 1000 + the signal that ended it, or 2000 when it had not ended
+# after a minute.
+fn _run(row, n): i64 {
+    var pid = sys_fork();
+    if (pid == 0) {
+        _assert_fail = 0;
+        _leave(n);
+        fncall0(row);
+        sys_exit(_assert_fail);
+    }
+    if (pid < 0) { return 3000; }
+    var st[8];
+    store64(&st, 0);
+    for (var ms = 0; ms < 60000; ms = ms + 5) {
+        if (sys_waitpid(pid, &st, 1) == pid) {
+            var s = load32(&st);
+            if ((s & 127) != 0) { return 1000 + (s & 127); }
+            return (s >> 8) & 255;
+        }
+        sleep_ms(5);
+    }
+    sys_kill(pid, 9);
+    sys_waitpid(pid, &st, 0);
+    return 2000;
+}
+#endif
+
+#ifdef CYRIUS_TARGET_WIN
+fn _virgin(): i64 {
+    if (_tlocal_next_slot == 16) { return 0; }       # the first row: nobody has
+    _patra_inited = 0;
+    _patra_tls_set = 0;
+    _patra_tls_gate = 0;
+    _patra_tls_ready = 0;
+    _tlocal_next_slot = 16;
+    for (var s = 16; s < TLOCAL_MAX_SLOTS; s = s + 1) { thread_local_set(s, 0); }
+    return 0;
+}
+
+fn _run(row, n): i64 {
+    var f0 = _assert_fail;
+    _virgin();
+    _leave(n);
+    fncall0(row);
+    return _assert_fail - f0;
+}
+#endif
+
+# ── Too few ────────────────────
+
+fn _refused(): i64 {
+    assert_eq(patra_init(), PATRA_ERR_IO, "patra_init answers PATRA_ERR_IO");
+    assert_eq(patra_initialized(), 0, "patra_initialized stays 0");
+    assert_eq(patra_open(_spath), 0, "patra_open refuses");
+    assert_eq(file_exists(_spath), 0, "and creates no file");
+    assert_eq(patra_cache_enable(1), PATRA_ERR_IO, "so does patra_cache_enable");
+    assert_eq(patra_exec(0, "DELETE FROM t"), PATRA_ERR_IO, "a statement on the 0 handle is an error");
+    return 0;
+}
+
+# The thread has no block here: patra_init did not get as far as installing one.
+fn _too_few(): i64 {
+    xunlink(_spath);
+    _refused();
+    assert_eq(patra_thread_release(), PATRA_OK, "patra_thread_release has nothing to give back");
+    # Nothing gives a slot back, so a second call finds no more of them.
+    _refused();
+    assert_eq(patra_thread_release(), PATRA_OK, "nor after a second call");
+    return 0;
+}
+
+# The program has one, and keeps something in a slot of its own (0 to 15 are
+# never handed out). On Linux thread_local_init puts a new block in its place.
+fn _own_block(): i64 {
+    assert_eq(thread_local_init(), 1, "premise: the program's own thread_local_init");
+    thread_local_set(15, 4242);
+    _refused();
+    assert_eq(thread_local_get(15), 4242, "the program's slot holds what it put there");
+    assert_eq(patra_thread_release(), PATRA_OK, "patra_thread_release has nothing to give back");
+    _refused();
+    assert_eq(thread_local_get(15), 4242, "and after a second call");
+    return 0;
+}
+
+# ── Enough ────────────────────
+
+fn _enough(): i64 {
+    xunlink(_spath);
+    assert_eq(patra_init(), PATRA_OK, "patra_init");
+    assert_eq(patra_initialized(), 1, "patra_initialized is 1");
+    var db = patra_open(_spath);
+    assert(db != 0, "patra_open");
+    assert_eq(patra_exec(db, "CREATE TABLE t (id INT, s STR)"), PATRA_OK, "CREATE TABLE");
+    for (var i = 0; i < 5; i = i + 1) {
+        assert_eq(patra_exec(db, "INSERT INTO t VALUES (7, 'a row')"), PATRA_OK, "INSERT");
+    }
+    var rs = patra_query(db, "SELECT SUM(id) FROM t WHERE s = 'a row'");
+    assert(rs != 0, "SELECT");
+    assert_eq(patra_result_get_int(rs, 0, 0), 35, "answers from every row");
+    patra_result_free(rs);
+    assert_eq(patra_init(), PATRA_OK, "patra_init again");
+    assert_eq(patra_exec(db, "DELETE FROM t"), PATRA_OK, "and a statement after it");
+    assert_eq(patra_close(db), PATRA_OK, "patra_close");
+    assert_eq(patra_thread_release(), PATRA_OK, "patra_thread_release");
+    xunlink(_spath);
+    return 0;
+}
+
+# ── Enough, and no memory for the block ────────────────────
+
+# ALLOC_MAX bounds the thread's block too. (macOS has one without asking for
+# memory: there it is patra's reserved pages that are refused, after the slots.)
+fn _no_block(): i64 {
+    var cap = ALLOC_MAX;
+    ALLOC_MAX = 8;
+    var r = patra_init();
+    ALLOC_MAX = cap;
+    assert_eq(r, PATRA_ERR_IO, "patra_init with its memory refused");
+    assert_eq(patra_initialized(), 0, "patra_initialized stays 0");
+    assert_eq(patra_thread_release(), PATRA_OK, "patra_thread_release looks in no block");
+    # The slots are claimed by now, and the next call goes on with them.
+    return _enough();
+}
+
+fn main() {
+    # First: on Windows, where the rows share a process, only the first finds the
+    # thread without a block.
+    test_group("the thread's block is refused, and then is not");
+    assert_eq(_run(&_no_block, 14), 0, "a retry has the slots the first call claimed");
+    test_group("too few thread-local slots are left for patra");
+    assert_eq(_run(&_too_few, 0), 0, "none");
+    assert_eq(_run(&_too_few, 1), 0, "one");
+    assert_eq(_run(&_too_few, 5), 0, "five");
+    assert_eq(_run(&_too_few, 12), 0, "twelve, all but one of what it needs");
+    assert_eq(_run(&_own_block, 5), 0, "five, and the program's own block");
+    test_group("enough are");
+    assert_eq(_run(&_enough, 13), 0, "thirteen, without the one it can spare");
+    assert_eq(_run(&_enough, 14), 0, "fourteen");
+    return assert_summary();
+}
+
+var r = main();
+sys_exit(r);

@@ -153,6 +153,12 @@ jobs:
         # the first statement after it never returned.
         run: cyrius test --timeout 300 tests/tcyr/patra_reset.tcyr
 
+      - name: patra_init refuses without thread-local slots
+        # A process of its own for each row (1.17.7): slots are claimed once in a
+        # process. Until then patra kept what it had no slot for in slot -1, the
+        # word before the thread's block.
+        run: cyrius test --timeout 300 tests/tcyr/patra_slots.tcyr
+
       - name: dist/patra.cyr compiles when included alone
         # A consumer that vendors the bundle writes `include "dist/patra.cyr"`
         # and nothing else. Run from a staging dir with NO cyrius.cyml: in the

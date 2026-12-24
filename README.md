@@ -76,7 +76,10 @@ patra_close(db);
 `patra_init()` is required, not optional. Without it `patra_open` returns `0` and
 logs `patra: patra_init() has not run` (since 1.16.1; it used to die with SIGSEGV on
 Linux, macOS and Windows). `patra_init` returns `PATRA_OK`, or `PATRA_ERR_IO` if an
-allocation it needs is refused. A library that wraps patra can ask first:
+allocation it needs is refused, or if the program's other libraries have left it fewer
+than 13 of the 112 thread-local slots a process can claim (since 1.17.7; it used to
+crash, or to use a word that was not its own). patra claims 14 and can do without the
+last. A library that wraps patra can ask first:
 `patra_initialized()` returns `1` once `patra_init` has succeeded. It is
 process-wide, so it cannot vouch for a thread that has no TLS block (see the
 *Concurrent readers* note below).

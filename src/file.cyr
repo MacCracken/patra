@@ -795,7 +795,7 @@ fn _pt_keep(n): i64 {
 # alloc()'d, from the bump heap, which has no free.
 enum SlabConst { PG_SLAB_MAX = 32; }
 
-# v6.4.65: patra's five thread-local slots are now claimed from cyrius's slot
+# v6.4.65: patra's thread-local slots (14) are claimed from cyrius's slot
 # allocator (thread_local_alloc, cyrius >= 6.4.65) instead of the hardcoded 0-4
 # literals, closing the shared-namespace collision class — a server linking patra
 # + sigil could otherwise clobber each other's per-thread state (cyrius issue
@@ -804,6 +804,7 @@ enum SlabConst { PG_SLAB_MAX = 32; }
 # (1.16.2) the writer's per-statement results in btree.cyr / table.cyr.
 # All of them are allocated together, exactly once, by _patra_tls_ensure(). -1 =
 # not yet allocated.  #skip-lint
+# 1.17.7: or there was none left, and patra_init refuses unless it is TLS_MINE.
 var TLS_SLAB_STACK = 0 - 1;
 var TLS_SLAB_TOP = 0 - 1;
 var _patra_tls_gate = 0;     # CAS gate: one thread allocates the slots
@@ -859,7 +860,9 @@ fn _patra_tls_ensure(): i64 {
         # 1.17.5: the generation it has not written yet (page.cyr).
         TLS_GENOUT = thread_local_alloc();
         TLS_HELD = thread_local_alloc();
-        # 1.17.5: whether it holds the statement mutex (lib.cyr).
+        # 1.17.5: whether it holds the statement mutex (lib.cyr). 1.17.7: and
+        # patra_init asks this one whether there were enough, so claim any new
+        # one above it.
         TLS_STMTMTX = thread_local_alloc();
         # 1.17.6: whether patra_init has set this block up (lib.cyr).
         TLS_MINE = thread_local_alloc();

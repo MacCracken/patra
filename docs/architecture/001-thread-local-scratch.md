@@ -1,19 +1,20 @@
-# 001 — Per-thread TLS scratch (the 16-slot namespace)
+# 001 — Per-thread TLS scratch (the shared slot namespace)
 
 > v1.12.0 "P2 concurrent readers". *What can't I derive from the code alone?*
 > The TLS slot map is a single shared namespace split across modules, and the
 > init contract differs by how a thread was born.
 
 Cyrius has no language-level thread-local variables. Patra leans on the
-stdlib `lib/thread_local.cyr` slot API — 16 i64 slots per thread, addressed
+stdlib `lib/thread_local.cyr` slot API — 128 i64 slots per thread, addressed
 through the thread-pointer register (`%fs` on x86_64, `TPIDR_EL0` on
-aarch64). `thread_local_get(slot)` / `thread_local_set(slot, val)`.
+aarch64). `thread_local_get(slot)` / `thread_local_set(slot, val)`. Slots 0 to 15
+are for programs that number their own; the other 112 are claimed, once in a
+process, by whoever calls `thread_local_alloc()`.
 
 ## The canonical slot map
 
-All patra modules draw from **one** 16-slot namespace. There is no
-per-module partitioning enforced by the compiler — it's convention. This is
-the authoritative map:
+All patra modules draw from **one** namespace, which they share with every other
+library in the program. patra claims 14 slots. This is the authoritative map:
 
 > **Indices are no longer hardcoded (v1.12.12).** The slots are claimed at
 > runtime by `_patra_tls_ensure` (`src/file.cyr`) via `thread_local_alloc()`,
@@ -48,6 +49,19 @@ functions the next, one each; `_stmt_lock`, `_stmt_unlock` and `_stmt_flock`
 (A slot for the row `tbl_insert` stored last went at v1.17.1: the function that
 stores the row now indexes it.)
 
+**When there are too few left (v1.17.7).** `thread_local_alloc()` answers -1 then,
+and slot -1 is a word like any other to `thread_local_get` / `_set`: the one before
+the thread's block, which is another variable's, the stdlib's own, or not mapped.
+(From cyrius 6.8.3 on they end the program for it, with exit code 70.) So
+`patra_init` claims all of them first of all, and answers `PATRA_ERR_IO` when
+`TLS_STMTMTX`, claim 12, is -1: they are claimed in order, so it is there only if the
+rest are. `patra_open` refuses from then on, and a later `patra_init` finds the same,
+for nothing gives a slot back. Claiming needs no block, so a refusal comes before
+`thread_local_init()`, which on Linux would put a new block in the place of the
+thread's own and lose what other libraries keep there.
+`TLS_MINE`, claim 13, is the one patra does without. **A new slot is claimed before
+`TLS_STMTMTX`**, or it is not covered. `tests/tcyr/patra_slots.tcyr` checks it.
+
 **Why the writer's results are per-thread (v1.16.2).** They were process
 globals, along with the B-tree insert's path, on the assumption that writers
 are serialized by the statement mutex. A statement **inside a transaction does
@@ -77,10 +91,10 @@ statement mutex (writers still take it; readers don't — see
 ## The init contract (differs by thread origin)
 
 - `patra_init` calls `thread_local_init()` for the **calling** (main or
-  foreign) thread (`src/lib.cyr`), before `_sql_init`. Called again before any
-  thread has been started, it keeps the block it set up (v1.17.6,
-  [note 007](007-memory-kept-across-alloc-reset.md)): on Linux a new one would
-  lose the old, with everything its slots name.
+  foreign) thread (`src/lib.cyr`), after it has claimed the slots (v1.17.7) and
+  before `_sql_init`. Called again before any thread has been started, it keeps the
+  block it set up (v1.17.6, [note 007](007-memory-kept-across-alloc-reset.md)): on
+  Linux a new one would lose the old, with everything its slots name.
 - Worker threads spawned via `lib/thread.cyr` receive their TLS block for
   free via `CLONE_SETTLS` — they **must NOT** call `thread_local_init`
   (doing so would re-install the register over an already-valid block).
@@ -112,8 +126,10 @@ things follow for anything added here.
   the caller can release between any two calls, inside a transaction too. A
   prepared statement, a result set and a handle own their memory already.
 
-`_patra_tls_ready` is tested first, because before any slot is claimed the
-process may have no TLS block to read. `test_thread_release_keeps_nothing` and
+It is the one public call that reads a slot without a handle, so it asks first
+whether a `patra_init` has had its slots and its block (`_patra_tls_set`, v1.17.7).
+Until one has, there may be no slot, or no block to read: that the slots are claimed
+(`_patra_tls_ready`, which it asked until then) says nothing of the block. `test_thread_release_keeps_nothing` and
 `test_thread_release_then_anything` (`tests/tcyr/patra.tcyr`) check all of it.
 
 ## Platform note

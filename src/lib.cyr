@@ -209,11 +209,25 @@ fn _patra_tls_kept(): i64 {
 
 # Initialize patra (call once before use, before spawning threads). Returns
 # PATRA_OK, or PATRA_ERR_IO when an allocation it needs is refused (1.16.1; it
-# returned nothing before). On failure `_patra_inited` stays 0, so patra_open
+# returned nothing before), or when the process has fewer than 13 thread-local
+# slots left for it (1.17.7). On failure `_patra_inited` stays 0, so patra_open
 # keeps refusing rather than reaching the faults this guards; a later call may
-# retry.
+# retry an allocation, but finds no slot more.
 fn patra_init(): i64 {
     _patra_inited = 0;
+    # 1.17.7: patra's slots, before anything reads one. One that was not to be had
+    # is -1, the word before the thread's block: not patra's, or not there at all.
+    # TLS_STMTMTX is the last that patra cannot do without; they are claimed in
+    # order and once, so it is there only if the rest are.
+    #
+    # ⚠ Before the block is installed, which claiming does not need: on Linux that
+    # puts a new one in the place of the thread's own, and a call that is refused
+    # would have lost what the program's other libraries keep there.
+    _patra_tls_ensure();
+    if (TLS_STMTMTX < 0) {
+        _pt_err("patra: patra_init failed: too few thread-local slots left");
+        return PATRA_ERR_IO;
+    }
     # Install this (main/foreign) thread's TLS block so the per-thread SQL
     # parse scratch (sql.cyr) resolves. Worker threads spawned via
     # lib/thread.cyr get their block free via CLONE_SETTLS — they must NOT
@@ -286,10 +300,11 @@ fn patra_init(): i64 {
 # thread too: its next statement allocates the scratch again. A second call, or
 # one on a thread that never called patra, does nothing. Like every patra call
 # it needs the thread's TLS block (a foreign thread's own thread_local_init());
-# before anything in the process has claimed patra's slots it does not look.
+# until a patra_init has had its slots and its block it does not look (1.17.7:
+# one that was refused may have left the thread without a block).
 # (issue 2026-12-21, from agnostic 0.4.6)
 fn patra_thread_release(): i64 {
-    if (_patra_tls_ready == 0) { return PATRA_OK; }
+    if (_patra_tls_set == 0) { return PATRA_OK; }
     _pg_slab_release();
     _sql_release();
     _held_release();
