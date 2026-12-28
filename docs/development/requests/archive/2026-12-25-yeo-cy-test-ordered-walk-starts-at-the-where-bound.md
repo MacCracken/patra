@@ -10,7 +10,9 @@
 > `seq < 32501` 851 → 74; at 25001, 17501, 10001 and 2501 4,354 → 74 or 75. Ascending the same, 74 to 78.
 > `test_ordered_walk_starts_at_the_bound` counts pages, and fails when the walk starts at the end of the index
 > again; `test_ordered_walk_from_a_bound_matches_a_scan` runs 1,000 random queries against a table with no
-> index on the column. `README.md` says what bounds a walk and what still ends in a scan.
+> index on the column. `README.md` says what bounds a walk and what still ends in a scan. Rows tied on every
+> `ORDER BY` column come in the index's order where the walk answers now and a scan did: end the `ORDER BY` with
+> a unique column, as `README.md` has said since 1.17.0. A walk by `seq` is not touched by that.
 
 # `ORDER BY … LIMIT` on an indexed column should start its walk at the `WHERE`'s bound — OPEN
 

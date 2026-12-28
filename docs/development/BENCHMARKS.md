@@ -9,9 +9,17 @@ box to compare. Databases live under `/tmp` (tmpfs, where `fdatasync` is free)
 except the group-commit rows and `insert_2k_in_txn`, which use a real disk.
 
 > **History, newest first.** What each release measured when it shipped. v1.17.1 replaced the per-area
-> tables that stood here since v1.9.5 / cyrius 6.0.1 with the one table below; the suite stands at **46
+> tables that stood here since v1.9.5 / cyrius 6.0.1 with the one table below; the suite stands at **47
 > benchmarks** (`insert_2k_in_txn` added at v1.14.0; `select_point_10k` and `update_point_10k` at v1.16.0;
-> `insert_1k_named_idx`, `listing_10k_limit51_scope_idx` and `listing_10k_limit51_named_idx` at v1.17.0).
+> `insert_1k_named_idx`, `listing_10k_limit51_scope_idx` and `listing_10k_limit51_named_idx` at v1.17.0;
+> `listing_10k_limit51_half_way` at v1.17.8, not in the table).
+>
+> - **v1.17.8: an ordered page costs about the same anywhere in the table.** The new row is the 51 rows half way
+>   down agnostic's listing, below a cursor on `submitted`. By pages read and instructions per query (user space),
+>   1.17.7 beside 1.17.8, both built by cyrius 6.8.5: 3,902 → 153 pages, 56,214,703 → 517,975 instructions
+>   (**109×**). 200 of 40,000 rows half way down: 4,354 → 74 pages, 139,758,090 → 662,564 (**211×**). At the newest
+>   end, where the walk had nothing to pass over, +1 %. The other rows were not measured again, and nothing was timed:
+>   the host was shared.
 >
 > - **v1.17.1: 43 rows level or faster, three slower.** `jsonl_append_1k` 2.8 → 3.2 µs is real — an append
 >   now checks that the last line is whole, one more system call; `jsonl_read_1k` +5 % and `delete_50` +1 % are

@@ -5,6 +5,65 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.8] - 2026-12-28 — `ORDER BY … LIMIT` starts its walk at the `WHERE`'s bound; cyrius 6.8.5
+
+The next page below a cursor, `WHERE seq < ? ORDER BY seq DESC LIMIT n` on an indexed `INT` column, costs about the same
+anywhere in a table. No call, SQL or file format changes: a consumer re-vendors, and that is all, unless an
+`ORDER BY … LIMIT` of its own leaves ties (*Changed*, the first point). Asked for by yeo-cy-test (request 2026-12-25).
+
+### Performance
+
+- **An ordered page away from the end of the table read every row before it.** `ORDER BY c … LIMIT n` walks `c`'s index and
+  stops at its `n`-th row (1.17.0). The walk began at the end of the index, and the `WHERE` turned down each row before the
+  cursor. After half as many pages as a scan reads, plus 32, it gave up; then the query read the table and sorted every
+  match. It begins at the first entry the `WHERE` leaves `c` now, and ends with the last one, in both directions.
+  Conditions on `c` itself bound it when they are joined by `AND`; with an `OR` it goes through the whole index, as before.
+- **The walk stops at a deleted row's entry, too.** Entries of deleted rows stay until `VACUUM`. With its rows found, the
+  walk passed over them until it met a live row. An `INSERT` into an `AUTOINCREMENT` table takes its id from the same walk.
+
+Pages read, and instructions of one query (x86_64, user space), 1.17.7 and 1.17.8 both built by cyrius 6.8.5:
+
+| Query | pages, 1.17.7 | 1.17.8 | instructions, 1.17.7 | 1.17.8 | |
+|---|---:|---:|---:|---:|---:|
+| 200 of 40,000 rows, `seq < 20001`, descending | 4,354 | 74 | 139,758,090 | 662,564 | 211× |
+| the same at the newest rows, `seq < 40001` | 76 | 76 | 659,490 | 666,043 | +1 % |
+| 51 of a listing of 10,000 wide rows, half way down | 3,902 | 153 | 56,214,703 | 517,975 | 109× |
+| 1,500 rows, the 7,999 after the last one deleted | 1,269 | 289 | | | |
+| an `INSERT` that takes its id, all of 20,000 rows deleted but the newest | 72 | 10 | | | |
+
+The third row is a new benchmark, `listing_10k_limit51_half_way`. The fourth is 545 pages when the walk begins at the bound
+and still passes over deleted rows. In the 40,000 rows a page of 200 takes 74 to 78 page reads wherever it is. Of 11,500
+random queries none read more pages than on 1.17.7. That is not a rule: a table of fewer than about 60 data pages can read
+up to about 30 pages more, where the walk answers now and gave up before (13 of another 13,440 queries). Nothing was timed:
+the machine was shared.
+
+What still ends in a scan, as `README.md` says now: another condition that few of the walked rows meet, and many deleted
+rows between the bound and the first live one.
+
+### Changed
+
+- **Rows tied on every `ORDER BY` column can come back in another order, and `LIMIT` can then keep others of them.** Such
+  rows come in the index's order when the walk answers and in the table's when a scan does (since 1.17.0). The walk answers
+  more queries now. A query whose `ORDER BY` ends with a unique column gives the rows it gave, in the order it gave them.
+- cyrius pin 6.8.2 → **6.8.5**. No source line changed for the move, and 1.17.7 passes all of its suites on it.
+  `cyrius.lock` holds 36 files (`lib/overflow.cyr` is new in the closure, 27 of the other 35 changed); the folded sakshi is
+  still 2.7.3.
+- `dist/patra.cyr` is 11,670 lines, 503,090 B (was 11,635 and 501,063), with the same 14 sidecar leaves. Demo 186,832 B
+  DCE-on, 327,872 B DCE-off, the same as 1.17.7 built by 6.8.5; 6.8.2 built that to 186,736 and 319,552.
+
+Rows: 48 in two new groups of `tests/tcyr/patra.tcyr`. `test_ordered_walk_starts_at_the_bound` counts the pages a query
+reads. `test_ordered_walk_from_a_bound_matches_a_scan` runs each query on a table with an index on the column and on a twin
+without one: ties at the bound and at the limit, bounds that meet, cross and leave nothing, both ends of i64, and 1,000
+random queries, 500 of them after rows are deleted and moved. On 1.17.7 16 of the 48 fail. Sixteen faults planted one at a
+time in the walk, its range and its two callers each fail a row of the suite, the start at the index's end among them.
+
+Gates, all on 6.8.5: 2,787 / 2,787 · `patra_slots` 8 / 8 · `patra_reset` 41 / 41 · `patra_uninit` 24 / 24 · raw-include
+6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. The five test files under
+`qemu-aarch64` and `qemu-riscv64` and on hardware, aarch64 (pi) and riscv64 (rv): the same counts; on pi the suite's scratch
+files were in memory, not on its card. The fuzz harnesses, libro and vidya pass under both emulators too. On macOS, both
+architectures (ecb, ach), 2,465 / 2,465, and the other four the same. On Windows (cass) 2,456 / 2,456, `patra_slots`
+136 / 136, `patra_reset` 402 / 402, 24 / 24 and 6 / 6.
+
 ## [1.17.7] - 2026-12-24 — patra_init refuses when too few thread-local slots are left for it; cyrius 6.8.2
 
 A process has 112 thread-local slots that libraries claim (`thread_local_alloc`), and nothing gives one back. patra claims
