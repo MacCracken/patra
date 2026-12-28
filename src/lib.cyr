@@ -3156,13 +3156,16 @@ fn _ow_entry(fd, hdr, ctx, key, ref): i64 {
     if (load64(ctx + OW_DESC) != 0) { if (key < load64(ctx + OW_LO)) { past = 1; } }
     elif (key > load64(ctx + OW_HI)) { past = 1; }
     if (past != 0) { store64(ctx + OW_DONE, 1); return 0; }
-    if (ref == (0 - 1)) { return 0; }                  # a tombstone
     var n = load64(ctx + OW_N);
     if (n >= load64(ctx + OW_LIM)) {
         # LIMIT 0 wants nothing; past the limit, only the last match's ties.
         if (n == 0) { store64(ctx + OW_DONE, 1); return 0; }
         if (key != load64(ctx + OW_LASTK)) { store64(ctx + OW_DONE, 1); return 0; }
     }
+    # A tombstone. Asked after the limit (1.17.8): a deleted row's key ends the
+    # walk as a live one's does. It was passed over, and so was every deleted row
+    # after it: the walk read on to the next live row, or gave up.
+    if (ref == (0 - 1)) { return 0; }
     var rsz = load64(ctx + OW_RSZ);
     var rbuf = load64(ctx + OW_RBUF);
     var rpg = _bt_ref_pg(ref);

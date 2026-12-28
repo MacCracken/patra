@@ -27,11 +27,11 @@ the `issues/` convention.
 
 ## Open requests
 
-- [`2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md`](2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md):
-  an `ORDER BY … LIMIT` below a cursor reads the index from its end, not from the cursor.
+None.
 
-Every shipped request is indexed in [`archive/`](archive/): sit's `DELETE` /
-`UPDATE` by index and its transaction that synced per page (both v1.17.1), the
+Every shipped request is indexed in [`archive/`](archive/): yeo-cy-test's page
+below a cursor (v1.17.8), sit's `DELETE` / `UPDATE` by index and its transaction
+that synced per page (both v1.17.1), the
 yeo-cy-test concurrent-readers P2 (v1.12.0) and insert-returning-id (v1.11.5),
 sit's BYTES `OR IGNORE` (v1.12.6), the argonaut audit-value escaping P1
 (v1.12.10), and sit's whole-table result-buffer report (v1.13.1).

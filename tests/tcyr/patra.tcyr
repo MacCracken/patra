@@ -13428,13 +13428,26 @@ fn test_ordered_walk_starts_at_the_bound() {
     pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq < 10 OR seq > 5990 ORDER BY seq DESC LIMIT 12", 12, 6000);
     assert(pn > 0, "an OR has the rows of both its sides");
 
+    # Deleted rows keep their entries until VACUUM. Past the last row wanted the
+    # walk stops at one of those, too.
+    patra_exec(db, "DELETE FROM lg WHERE seq < 2000");
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq < 2050 ORDER BY seq DESC LIMIT 50", 50, 2049);
+    assert(pn > 0 && pn <= room, "the last rows before deleted ones (it read all of theirs, too)");
+    patra_exec(db, "DELETE FROM lg WHERE seq > 4000 AND seq < 5500");
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq > 3950 ORDER BY seq LIMIT 50", 50, 3951);
+    assert(pn > 0 && pn <= room, "the other way");
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq > 3950 ORDER BY seq LIMIT 60", 60, 3951);
+    assert(pn > 0 && pn <= room + 60, "and rows past them are still found");
+
     # The walk's other caller: the next AUTOINCREMENT id is the last entry's.
     patra_exec(db, "CREATE TABLE au (id INT AUTOINCREMENT, s STR)");
     patra_begin(db);
     for (var i = 0; i < 3000; i = i + 1) { patra_exec(db, "INSERT INTO au (s) VALUES ('x')"); }
     patra_commit(db);
     patra_exec(db, "DELETE FROM au WHERE id < 3000");
+    _rd_on(db);
     patra_exec(db, "INSERT INTO au (s) VALUES ('y')");
+    assert(_rd_off() < 12, "INSERT after all rows but the newest are deleted (it read 64 pages, then the table)");
     assert_eq(_wr_n(db, "SELECT id FROM au WHERE s = 'y'"), 3001, "and its id is the next one");
     patra_exec(db, "INSERT INTO au VALUES (9223372036854775806, 'z')");
     patra_exec(db, "INSERT INTO au (s) VALUES ('last')");

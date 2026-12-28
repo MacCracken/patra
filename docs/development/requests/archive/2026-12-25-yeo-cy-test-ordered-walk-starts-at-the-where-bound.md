@@ -1,3 +1,17 @@
+> **SHIPPED v1.17.8 (2026-12-28).** The walk starts at the first index entry the `WHERE` leaves the ordered
+> column, not at the end of the index, and ends with the last one, in both directions. Conditions joined by
+> `AND` bound it; an `OR` does not. The patch below is the direction taken. It left one cost, which is gone
+> too: with its rows found, the walk passed over the entries of deleted rows until it met a live one. With
+> 7,999 rows deleted just before the last one wanted that was 256 of 545 pages, and an `INSERT` into an
+> `AUTOINCREMENT` table, the walk's other caller, read 72 pages for its id after all rows but the newest had
+> been deleted (10 now).
+>
+> The reproduction's table of 40,000 rows, pages read for 200 rows: at the newest rows 76, as before; at
+> `seq < 32501` 851 → 74; at 25001, 17501, 10001 and 2501 4,354 → 74 or 75. Ascending the same, 74 to 78.
+> `test_ordered_walk_starts_at_the_bound` counts pages, and fails when the walk starts at the end of the index
+> again; `test_ordered_walk_from_a_bound_matches_a_scan` runs 1,000 random queries against a table with no
+> index on the column. `README.md` says what bounds a walk and what still ends in a scan.
+
 # `ORDER BY … LIMIT` on an indexed column should start its walk at the `WHERE`'s bound — OPEN
 
 **Status:** 🟡 **OPEN.**
