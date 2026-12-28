@@ -27,7 +27,8 @@ the `issues/` convention.
 
 ## Open requests
 
-None.
+- [`2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md`](2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md):
+  an `ORDER BY … LIMIT` below a cursor reads the index from its end, not from the cursor.
 
 Every shipped request is indexed in [`archive/`](archive/): sit's `DELETE` /
 `UPDATE` by index and its transaction that synced per page (both v1.17.1), the
