@@ -11017,6 +11017,11 @@ fn _ow_check(db, q, n): i64 {
 fn _ow_plan_n(db, q): i64 {
     sql_tokenize(q);
     if (sql_parse() != PATRA_OK) { return 0 - 2; }
+    return _ow_planned(db);
+}
+
+# The same for the query already parsed.
+fn _ow_planned(db): i64 {
     var fd = _db_fd(db);
     var hdr = _db_hdr(db);
     _pc_refresh(fd, hdr);
@@ -13350,6 +13355,291 @@ fn test_queries_read_what_they_need() {
     cleanup();
 }
 
+# ── 1.17.8 ─────────────────────────────────────────────────────────────────
+
+# The pages `q` reads, or -1 when it does not give `want` rows, the first of
+# them with `first` in column 0.
+fn _ob_pages(db, q, want, first): i64 {
+    _rd_on(db);
+    var rs = patra_query(db, q);
+    var pages = _rd_off();
+    if (patra_result_count(rs) != want) { pages = 0 - 1; }
+    elif (want > 0) { if (patra_result_get_int(rs, 0, 0) != first) { pages = 0 - 1; } }
+    if (rs != 0) { patra_result_free(rs); }
+    return pages;
+}
+
+# A page of an ordered read costs the same wherever its cursor is. 6,000 rows,
+# 14 to a page. 1.17.7 read 47 pages at either end, 32 more for each 300 rows
+# from there, and 710 past a third of the table: half a scan's, then a scan's.
+fn test_ordered_walk_starts_at_the_bound() {
+    test_group("ORDER BY c ... LIMIT below a cursor on c reads the index from the cursor (1.17.8)");
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_set_sync_mode(db, PATRA_SYNC_BATCH);
+    patra_exec(db, "CREATE TABLE lg (seq INT, half INT, back INT, id STR)");
+    patra_exec(db, "CREATE INDEX lg_back ON lg (back)");
+    var st = patra_prepare(db, "INSERT INTO lg VALUES (?, ?, ?, 'an id')");
+    patra_begin(db);
+    for (var i = 1; i <= 6000; i = i + 1) {
+        patra_bind_int(st, 0, i);
+        patra_bind_int(st, 1, i % 2);
+        patra_bind_int(st, 2, 6001 - i);
+        patra_exec_prepared(db, st);
+    }
+    patra_commit(db);
+    patra_finalize(st);
+    var q[160];
+    var base = _ob_pages(db, "SELECT * FROM lg WHERE seq < 6001 ORDER BY seq DESC LIMIT 50", 50, 6000);
+    assert(base > 0 && base < 60, "premise: the newest 50 rows take a few pages, the declined lookup's among them");
+    # A node more or less, by where in its leaf and its data page the cursor falls.
+    var room = base + 8;
+    var most = 0;
+    for (var at = 5701; at > 1100; at = at - 300) {
+        _mk(&q, "SELECT * FROM lg WHERE seq < ", at, " ORDER BY seq DESC LIMIT 50");
+        var pg = _ob_pages(db, &q, 50, at - 1);
+        if (pg < 0) { pg = 1000000; }
+        if (pg > most) { most = pg; }
+    }
+    assert(most <= room, "seq < ? ORDER BY seq DESC: anywhere in the table (it read 710 pages in most of it)");
+    most = 0;
+    for (var at = 0; at < 4900; at = at + 300) {
+        _mk(&q, "SELECT * FROM lg WHERE seq > ", at, " ORDER BY seq LIMIT 50");
+        var pg = _ob_pages(db, &q, 50, at + 1);
+        if (pg < 0) { pg = 1000000; }
+        if (pg > most) { most = pg; }
+    }
+    assert(most <= room, "seq > ? ORDER BY seq: the same");
+    assert(_ob_pages(db, "SELECT * FROM lg WHERE seq <= 3000 ORDER BY seq DESC LIMIT 50", 50, 3000) <= room, "seq <= ?");
+    assert(_ob_pages(db, "SELECT * FROM lg WHERE seq >= 3000 ORDER BY seq LIMIT 50", 50, 3000) <= room, "seq >= ?");
+    var pn = _ob_pages(db, "SELECT back FROM lg WHERE back < 3001 ORDER BY back DESC LIMIT 50", 50, 3000);
+    assert(pn > 0 && pn <= room, "by a named index");
+    pn = _ob_pages(db, "SELECT back FROM lg WHERE back > 3000 ORDER BY back LIMIT 50", 50, 3001);
+    assert(pn > 0 && pn <= room, "the other way");
+    # A second condition: twice the rows are looked at, not the rows before them.
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE half = 0 AND seq < 3001 ORDER BY seq DESC LIMIT 50", 50, 3000);
+    assert(pn > 0 && pn <= room + 6, "with a condition on another column");
+    # The range's far end ends the walk: 1,100 rows, fewer than LIMIT.
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq < 3001 AND seq > 1900 ORDER BY seq DESC LIMIT 2000", 1100, 3000);
+    assert(pn > 0 && pn < 280, "two bounds: read between them, and no further (it read 712)");
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq < 3001 AND seq > 1900 ORDER BY seq LIMIT 2000", 1100, 1901);
+    assert(pn > 0 && pn < 280, "the other way");
+    # An OR leaves no bound, and its rows are found.
+    pn = _ob_pages(db, "SELECT seq FROM lg WHERE seq < 10 OR seq > 5990 ORDER BY seq DESC LIMIT 12", 12, 6000);
+    assert(pn > 0, "an OR has the rows of both its sides");
+
+    # The walk's other caller: the next AUTOINCREMENT id is the last entry's.
+    patra_exec(db, "CREATE TABLE au (id INT AUTOINCREMENT, s STR)");
+    patra_begin(db);
+    for (var i = 0; i < 3000; i = i + 1) { patra_exec(db, "INSERT INTO au (s) VALUES ('x')"); }
+    patra_commit(db);
+    patra_exec(db, "DELETE FROM au WHERE id < 3000");
+    patra_exec(db, "INSERT INTO au (s) VALUES ('y')");
+    assert_eq(_wr_n(db, "SELECT id FROM au WHERE s = 'y'"), 3001, "and its id is the next one");
+    patra_exec(db, "INSERT INTO au VALUES (9223372036854775806, 'z')");
+    patra_exec(db, "INSERT INTO au (s) VALUES ('last')");
+    assert_eq(_wr_n(db, "SELECT id FROM au WHERE s = 'last'"), 0x7FFFFFFFFFFFFFFF, "at the largest i64, too");
+    assert_eq(patra_exec(db, "INSERT INTO au (s) VALUES ('none')"), PATRA_ERR_FULL, "after which no id is left");
+    patra_close(db);
+    cleanup();
+}
+
+var _tw_walks = 0;           # queries of _tw that the ordered walk could answer
+
+# One query on ci, whose k and m have an index, and on cn, which has none on
+# them: 0 when both give the same rows in the same order. The walk by itself,
+# which a lookup keeps from running, has to take every match, or as many as LIMIT
+# asks for and the last one's ties. `tail` follows the table's name; `binds`
+# holds four words for its placeholders.
+fn _tw(db, tail, binds): i64 {
+    var q[256];
+    var rs[16];
+    var st = 0;
+    for (var t = 0; t < 2; t = t + 1) {
+        if (st != 0) { patra_finalize(st); }
+        var p = 0;
+        if (t == 0) { p = _t_puts(&q, "SELECT * FROM cn"); } else { p = _t_puts(&q, "SELECT * FROM ci"); }
+        store8(_t_puts(p, tail), 0);
+        st = patra_prepare(db, &q);
+        for (var i = 0; i < 4; i = i + 1) { patra_bind_int(st, i, load64(binds + i * 8)); }
+        store64(&rs + t * 8, patra_query_prepared(db, st));
+    }
+    var want = load64(&rs);
+    var got = load64(&rs + 8);
+    var n = patra_result_count(want);
+    var bad = 1 - _ow_same_prefix(want, got, n + 1);
+    _stmt_restore(st);
+    _apply_binds(st);
+    var lim = _pr_limit();
+    var took = _ow_planned(db);
+    if (took >= 0) {
+        _tw_walks = _tw_walks + 1;
+        if (took < n) { bad = bad + 1; }
+        if (n < lim) { if (took != n) { bad = bad + 1; } }
+    }
+    if (want != 0) { patra_result_free(want); }
+    if (got != 0) { patra_result_free(got); }
+    patra_finalize(st);
+    return bad;
+}
+
+# _tw with one condition's value, or two.
+fn _tw2(db, tail, a, b): i64 {
+    var binds: i64[4];
+    store64(&binds, a);
+    store64(&binds + 8, b);
+    store64(&binds + 16, 0);
+    store64(&binds + 24, 0);
+    return _tw(db, tail, &binds);
+}
+
+# A value of k to ask for: one of the table's, one between two, or an end of i64.
+fn _tw_key(): i64 {
+    var r = _rand(24);
+    if (r == 0) { return 0 - 0x7FFFFFFFFFFFFFFF - 1; }
+    if (r == 1) { return 0 - 0x7FFFFFFFFFFFFFFF; }
+    if (r == 2) { return 0x7FFFFFFFFFFFFFFF; }
+    if (r == 3) { return 0x7FFFFFFFFFFFFFFE; }
+    if (r == 4) { return 70; }
+    return (_rand(520) - 260) * 7 + _rand(2);
+}
+
+# `steps` random queries: one to three conditions, joined by AND or OR, on the
+# ordered column and on others; both directions; LIMIT from 0 to past the table.
+fn _tw_random(db, steps): i64 {
+    var tail[256];
+    var binds: i64[4];
+    var bad = 0;
+    for (var s = 0; s < steps; s = s + 1) {
+        var p = _t_puts(&tail, " WHERE ");
+        var nc = 1 + _rand(3);
+        var any = _rand(4);
+        for (var i = 0; i < nc; i = i + 1) {
+            if (i > 0) { if (any == 0) { p = _t_puts(p, " OR "); } else { p = _t_puts(p, " AND "); } }
+            var c = _rand(10);
+            if (c < 7) { p = _t_puts(p, "k "); store64(&binds + i * 8, _tw_key()); }
+            elif (c < 9) { p = _t_puts(p, "m "); store64(&binds + i * 8, _rand(5)); }
+            else { p = _t_puts(p, "u "); store64(&binds + i * 8, _rand(3200)); }
+            var op = _rand(14);
+            if (op < 3) { p = _t_puts(p, "< ?"); }
+            elif (op < 6) { p = _t_puts(p, "> ?"); }
+            elif (op < 9) { p = _t_puts(p, "<= ?"); }
+            elif (op < 12) { p = _t_puts(p, ">= ?"); }
+            elif (op < 13) { p = _t_puts(p, "= ?"); }
+            else { p = _t_puts(p, "!= ?"); }
+        }
+        p = _t_puts(p, " ORDER BY k");
+        if (_rand(2) == 0) { p = _t_puts(p, " DESC"); }
+        var then = _rand(4);
+        if (then == 0) { p = _t_puts(p, ", m"); }
+        if (then == 1) { p = _t_puts(p, ", m DESC"); }
+        p = _t_puts(p, ", u");
+        if (_rand(2) == 0) { p = _t_puts(p, " DESC"); }
+        p = _t_puts(p, " LIMIT ");
+        var l = _rand(6);
+        if (l == 0) { p = _t_puts(p, "1"); }
+        elif (l == 1) { p = _t_puts(p, "7"); }
+        elif (l == 2) { p = _t_puts(p, "60"); }
+        elif (l == 3) { p = _t_puts(p, "400"); }
+        elif (l == 4) { p = _t_puts(p, "5000"); }
+        else { p = _t_putu(p, _rand(30)); }
+        store8(p, 0);
+        bad = bad + _tw(db, &tail, &binds);
+    }
+    return bad;
+}
+
+# One statement against ci and cn.
+fn _tw_exec(db, a, b): i64 {
+    var q[256];
+    for (var t = 0; t < 2; t = t + 1) {
+        var p = _t_puts(&q, a);
+        if (t == 0) { p = _t_puts(p, "ci"); } else { p = _t_puts(p, "cn"); }
+        store8(_t_puts(p, b), 0);
+        if (patra_exec(db, &q) != PATRA_OK) { return 1; }
+    }
+    return 0;
+}
+
+fn test_ordered_walk_from_a_bound_matches_a_scan() {
+    test_group("a walk from a bound gives what a scan and a sort give (1.17.8)");
+    cleanup();
+    var db = patra_open(_tpath);
+    patra_set_sync_mode(db, PATRA_SYNC_BATCH);
+    patra_exec(db, "CREATE TABLE ci (u INT, k INT, m INT, s STR)");
+    patra_exec(db, "CREATE TABLE cn (u INT, k INT, m INT, s STR)");
+    patra_exec(db, "CREATE INDEX ci_k ON ci (k)");
+    patra_exec(db, "CREATE INDEX ci_m ON ci (m)");
+    assert_eq(patra_exec(db, "CREATE INDEX ci_km ON ci (k, m)"), PATRA_ERR_SYNTAX, "an index has one column");
+    var lo = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    var hi = 0x7FFFFFFFFFFFFFFF;
+    # Keys that repeat, 400 rows with one key, and rows at both ends of i64.
+    _rnd = 1178;
+    var s1 = patra_prepare(db, "INSERT INTO ci VALUES (?, ?, ?, 's')");
+    var s2 = patra_prepare(db, "INSERT INTO cn VALUES (?, ?, ?, 's')");
+    patra_begin(db);
+    for (var i = 0; i < 3000; i = i + 1) {
+        var k = (_rand(500) - 250) * 7;
+        if (i >= 1000 && i < 1400) { k = 70; }
+        if (i % 500 == 1) { k = lo; }
+        if (i % 500 == 2) { k = hi; }
+        if (i % 500 == 4) { k = lo + 1; }
+        if (i % 500 == 5) { k = hi - 1; }
+        var m = _rand(5);
+        patra_bind_int(s1, 0, i); patra_bind_int(s1, 1, k); patra_bind_int(s1, 2, m);
+        patra_bind_int(s2, 0, i); patra_bind_int(s2, 1, k); patra_bind_int(s2, 2, m);
+        patra_exec_prepared(db, s1);
+        patra_exec_prepared(db, s2);
+    }
+    patra_commit(db);
+    patra_finalize(s1);
+    patra_finalize(s2);
+
+    # Ties at the bound, and at the limit.
+    _tw_walks = 0;
+    assert_eq(_tw2(db, " WHERE k <= ? ORDER BY k DESC, u LIMIT 5", 70, 0), 0, "the bound's own rows, the last of them first");
+    assert_eq(_tw2(db, " WHERE k >= ? ORDER BY k, u LIMIT 5", 70, 0), 0, "ascending");
+    assert_eq(_tw2(db, " WHERE k < ? ORDER BY k DESC, u LIMIT 5", 70, 0), 0, "none of them below it");
+    assert_eq(_tw2(db, " WHERE k > ? ORDER BY k, u LIMIT 5", 70, 0), 0, "nor above it");
+    assert_eq(_tw2(db, " WHERE k <= ? ORDER BY k DESC, u DESC LIMIT 450", 70, 0), 0, "a limit past them");
+    assert_eq(_tw2(db, " WHERE k <= ? ORDER BY k DESC, m, u DESC LIMIT 20", 77, 0), 0, "a limit among them");
+    assert_eq(_tw2(db, " WHERE k >= ? ORDER BY k, m DESC, u LIMIT 20", 63, 0), 0, "ascending");
+    # Bounds that meet, that cross, and that leave nothing between them.
+    assert_eq(_tw2(db, " WHERE k >= ? AND k <= ? ORDER BY k DESC, u LIMIT 9", 70, 70), 0, "one key between the bounds");
+    assert_eq(_tw2(db, " WHERE k = ? AND k < ? ORDER BY k, u LIMIT 9", 70, 500), 0, "an equality and a bound");
+    assert_eq(_tw2(db, " WHERE k = ? AND k < ? ORDER BY k, u LIMIT 9", 70, 70), 0, "that exclude each other");
+    assert_eq(_tw2(db, " WHERE k > ? AND k < ? ORDER BY k LIMIT 9", 700, 70), 0, "bounds that cross");
+    assert_eq(_tw2(db, " WHERE k > ? AND k < ? ORDER BY k DESC LIMIT 9", 700, 70), 0, "descending");
+    assert_eq(_tw2(db, " WHERE k > ? AND k < ? ORDER BY k DESC LIMIT 9", 70, 71), 0, "no integer between them");
+    # The ends of i64.
+    assert_eq(_tw2(db, " WHERE k <= ? ORDER BY k DESC, u LIMIT 8", hi, 0), 0, "k <= the largest");
+    assert_eq(_tw2(db, " WHERE k < ? ORDER BY k DESC, u LIMIT 8", hi, 0), 0, "k < the largest");
+    assert_eq(_tw2(db, " WHERE k > ? ORDER BY k, u LIMIT 8", hi, 0), 0, "k > the largest: no row");
+    assert_eq(_tw2(db, " WHERE k > ? ORDER BY k DESC, u LIMIT 8", hi, 0), 0, "descending");
+    assert_eq(_tw2(db, " WHERE k >= ? ORDER BY k, u LIMIT 8", hi, 0), 0, "k >= the largest");
+    assert_eq(_tw2(db, " WHERE k >= ? ORDER BY k, u LIMIT 8", lo, 0), 0, "k >= the smallest");
+    assert_eq(_tw2(db, " WHERE k > ? ORDER BY k, u LIMIT 8", lo, 0), 0, "k > the smallest");
+    assert_eq(_tw2(db, " WHERE k < ? ORDER BY k DESC, u LIMIT 8", lo, 0), 0, "k < the smallest: no row");
+    assert_eq(_tw2(db, " WHERE k < ? ORDER BY k, u LIMIT 8", lo, 0), 0, "ascending");
+    assert_eq(_tw2(db, " WHERE k <= ? ORDER BY k DESC, u LIMIT 8", lo, 0), 0, "k <= the smallest");
+    assert_eq(_tw_walks, 23, "premise: the walk answers every one of these");
+
+    _tw_walks = 0;
+    assert_eq(_tw_random(db, 500), 0, "500 random queries agree with a table that has no index on the column");
+    assert(_tw_walks > 300, "premise: the walk could answer most of them");
+    # Rows deleted: a key's all, some of a key's, a range; and rows moved.
+    var ex = _tw_exec(db, "DELETE FROM ", " WHERE m = 3 AND u > 1500");
+    ex = ex + _tw_exec(db, "DELETE FROM ", " WHERE k > 300 AND k < 700");
+    ex = ex + _tw_exec(db, "DELETE FROM ", " WHERE k = 70 AND m = 1");
+    ex = ex + _tw_exec(db, "UPDATE ", " SET k = 350 WHERE m = 2 AND u < 900");
+    assert_eq(ex, 0, "premise: the same is done to both");
+    _tw_walks = 0;
+    assert_eq(_tw_random(db, 500), 0, "500 more after rows are deleted and moved");
+    assert(_tw_walks > 250, "premise: the walk could answer most of them");
+    patra_close(db);
+    cleanup();
+}
+
 # ── ALTER ──
 
 # An ALTER that fails leaves the table it found.
@@ -14171,6 +14461,9 @@ fn main() {
     test_alter_is_all_or_nothing();
     test_statements_report_failed_reads();
     test_open_creates_once();
+    # 1.17.8
+    test_ordered_walk_starts_at_the_bound();
+    test_ordered_walk_from_a_bound_matches_a_scan();
     # 1.17.4
     test_thread_release_keeps_nothing();
     test_thread_release_then_anything();

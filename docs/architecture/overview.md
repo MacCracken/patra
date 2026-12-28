@@ -179,9 +179,12 @@ Every candidate row is still tested against the whole WHERE.
 column, walks `c`'s index in the ORDER BY's direction, evaluating the WHERE on
 each row, and stops once `n` rows matched and the key moved past the last
 match's (ties at the limit are kept, so the sort and LIMIT after it are exact).
-It is planned only when the lookup above declines, and gives up — the query
-scans — after reading half the pages a scan would plus 32, or on an entry that
-does not agree with its row (`_ow_run`, lib.cyr).
+Conditions of an `AND` on `c` itself bound the walk (v1.17.8, `_idx_range`): it
+starts at the first entry in their range, not at the end of the index, and ends
+with the last. An `OR` leaves no bound. It is planned only when the lookup above
+declines, and gives up — the query scans — after reading half the pages a scan
+would plus 32, or on an entry that does not agree with its row (`_ow_run`,
+lib.cyr).
 
 ## SQL Pipeline
 

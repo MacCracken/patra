@@ -321,8 +321,14 @@ be issued on every start); an eighth is `PATRA_ERR_FULL`. A `WHERE` lookup uses 
 named index when the primary does not serve it, and `SELECT … ORDER BY col …
 LIMIT n` on an indexed `INT` column walks that index newest- or oldest-first and
 stops once it has `n` rows (ties included), instead of reading and sorting every
-match. Rows tied on every `ORDER BY` column then come back in index order, which
-can differ from a scan's — end the `ORDER BY` with a unique column where the order
+match. Conditions on that column joined by `AND` bound the walk (1.17.8): the next
+page below a cursor, `WHERE col < ? ORDER BY col DESC LIMIT n`, starts at the
+cursor and costs about the same anywhere in the table. A walk that has read half as many
+pages as a scan would, plus 32, gives up, and the query scans: another condition
+that few of the walked rows meet costs that, and so do many deleted rows between
+the bound and the first live one (their entries stay until `VACUUM`). Rows tied on
+every `ORDER BY` column come back in index order when the walk answers, which can
+differ from a scan's — end the `ORDER BY` with a unique column where the order
 of ties matters. ⚠ **A file in which a named index has been created is format version 2**, and
 stays so after the index's table or column is dropped; a patra before 1.17.0
 refuses to open it ("invalid magic") rather than write rows the index never hears

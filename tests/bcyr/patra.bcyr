@@ -913,6 +913,20 @@ fn main() {
         if (lrs2 != 0) { patra_result_free(lrs2); }
     }
     vec_push(benches, b_l2);
+    # --- 1.17.8: the page of 51 half way down the same listing ---
+    # The walk starts at the cursor. It started at the newest row, gave up, and
+    # the query scanned (request 2026-12-25).
+    var mid_q = patra_prepare(_bdb, "SELECT * FROM crews WHERE scope = 'tenant' AND submitted <= ? ORDER BY submitted DESC, crew_id DESC LIMIT 51");
+    patra_bind_int(mid_q, 0, 1700000000 + 5000 * 3);
+    var b_l3 = bench_new("listing_10k_limit51_half_way");
+    for (var lsr3 = 0; lsr3 < 200; lsr3 = lsr3 + 1) {
+        bench_batch_start(b_l3);
+        var lrs3 = patra_query_prepared(_bdb, mid_q);
+        bench_batch_stop(b_l3, 1);
+        if (lrs3 != 0) { patra_result_free(lrs3); }
+    }
+    patra_finalize(mid_q);
+    vec_push(benches, b_l3);
     patra_close(_bdb);
     _bcleanup();
 
