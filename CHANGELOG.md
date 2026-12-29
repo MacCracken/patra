@@ -5,6 +5,22 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.9] - 2026-12-29 — cyrius 6.8.6
+
+The cyrius pin moves to 6.8.6. Nothing changes for a program that uses patra: no source line, call, SQL or file format did,
+and `dist/patra.cyr` differs from 1.17.8's in its version line only.
+
+### Changed
+
+- cyrius pin 6.8.5 → **6.8.6**. `cyrius.lock` holds the same 36 files; the seven syscall files changed, the folded sakshi is
+  still 2.7.3. Demo 186,832 B without its dead code and 327,872 B with it, the same as built by 6.8.5. From 6.8.6 on a build
+  leaves dead code out by default, so the second number needs `CYRIUS_DCE=0`.
+
+Gates, all on 6.8.6: 2,787 / 2,787 · `patra_slots` 8 / 8 · `patra_reset` 41 / 41 · `patra_uninit` 24 / 24 · raw-include
+6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19 · fmt + lint 0-warn. The five test files, the fuzz
+harnesses, libro and vidya under `qemu-aarch64` and `qemu-riscv64`: the same counts. The test files build for Windows and
+both macOS targets, and the demo for Windows and agnos, without a warning. Nothing was run on other hardware for this release.
+
 ## [1.17.8] - 2026-12-28 — `ORDER BY … LIMIT` starts its walk at the `WHERE`'s bound; cyrius 6.8.5
 
 The next page below a cursor, `WHERE seq < ? ORDER BY seq DESC LIMIT n` on an indexed `INT` column, costs about the same

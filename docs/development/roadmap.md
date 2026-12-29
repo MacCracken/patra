@@ -1,6 +1,6 @@
 # Patra Development Roadmap
 
-> **Last refreshed**: 2026-12-28 (v1.17.8)
+> **Last refreshed**: 2026-12-29 (v1.17.9)
 >
 > Thin **backlog index**, **forward-looking only**. Nothing shipped belongs here —
 > per-release detail lives in [`../../CHANGELOG.md`](../../CHANGELOG.md), the
@@ -8,7 +8,7 @@
 > in [`state.md`](state.md). Open consumer requests live one-file-each in
 > [`requests/`](requests/); upstream cyrius bugs in [`issues/`](issues/).
 
-> **Current**: **v1.17.8**, cyrius pin **6.8.5**, zero `[deps.*]` git blocks.
+> **Current**: **v1.17.9**, cyrius pin **6.8.6**, zero `[deps.*]` git blocks.
 > Gates green: **2787 tests** (+ 41 across `alloc_reset()`, + 8 with few thread-local slots left, + 6 raw-include, + 24 in
 > the no-`patra_init` process, + 16 on the agnos arms), **9/9 fuzz**, 47 benchmarks, lint 0-warn, fmt clean, libro 15/15,
 > vidya 19/19, `dist/` in sync (**14** sidecar leaves), no raw syscalls or
@@ -44,6 +44,7 @@ resolved in agnos **1.57.7** and archived there
 
 ### Recently shipped
 
+- **v1.17.9** — cyrius 6.8.5 → 6.8.6, no source line changed. CHANGELOG [1.17.9].
 - **v1.17.8** — `ORDER BY c … LIMIT n` below a cursor on `c` starts its index walk at the
   cursor, not at the end of the index, and stops at a deleted row's entry as at a live
   one's ([the request](requests/archive/2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md));
@@ -194,7 +195,7 @@ transaction, `test_no_mutex_flock_deadlock` kept 40 of 60 rows), was fixed in
 cyrius **6.7.13**: a re-taken lock stays held. Built by it, the row passes on
 cass (v1.16.4's run).
 
-**Three requests remain written up, not filed** (checked against 6.8.0 at v1.17.5; the
+**Three requests remain written up, not filed** (checked against 6.8.6 at v1.17.9; the
 fourth, word-at-a-time `memset` / `memcpy`, shipped in cyrius 6.7.19 — patra keeps
 `_pt_zero` / `_pt_copy`, which clear 4 KB in 6,967 instructions to `memset`'s 10,824
 and copy it in 9,915 to `memcpy`'s 13,387):
@@ -294,8 +295,8 @@ Windows under wine on the verification host, 2,108 / 2,108 and 24 / 24. v1.17.1
 | Target | Built | Run | Flush | Writers serialized | WAL recovery (open and every statement) | `O_NOFOLLOW` |
 |---|---|---|---|---|---|---|
 | Linux x86_64 | CI | CI, full suite | fdatasync | yes (blocking `flock`) | yes | enforced |
-| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6): 2,075 / 2,075, 18 / 18; under `qemu-aarch64` (1.17.0, the 6.7.18 pin): the suite 2,224 / 2,224, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.1) 2,497 / 2,497, 24 / 24, 8/8 fuzz; (1.17.3, the 6.7.21 pin) 2,502 / 2,502, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.4, the 6.8.0 pin) 2,534 / 2,534, 24 / 24, 8/8 fuzz, 3/3 programs; there and on pi (1.17.5, the same pin) 2,739 / 2,739, 24 / 24, 9/9 fuzz, 3/3 programs; 1.17.6 the same under `qemu-aarch64` and `patra_reset` 41 / 41, both suites and the no-`patra_init` test on pi; 1.17.7 (the 6.8.2 pin), there and on pi: the five test files, `patra_slots` 8 / 8 the new one; fuzz and programs not re-run; 1.17.8 (the 6.8.5 pin), there and on pi: the five test files, the suite 2,787 / 2,787, and under `qemu-aarch64` 9/9 fuzz, 3/3 programs | fdatasync | yes | yes | enforced |
-| Linux riscv64 | by hand (`cycc_riscv64`) | on rv, real hardware (1.17.7, the 6.8.2 pin): the suite 2,739 / 2,739, `patra_reset` 41 / 41, `patra_slots` 8 / 8, the no-`patra_init` test 24 / 24, raw-include 6 / 6; fuzz and programs not run; 1.17.8 (the 6.8.5 pin), there and under `qemu-riscv64`: the same five, the suite 2,787 / 2,787, and under `qemu-riscv64` 9/9 fuzz, 3/3 programs | fdatasync | yes | yes | enforced |
+| Linux aarch64 | by hand | full suite, the no-`patra_init` test, 8/8 fuzz, 3/3 programs under `qemu-aarch64` (1.16.2); every harness under `qemu-aarch64` and on pi, real hardware (1.16.5, cyrius 6.7.15 lane tree): the suite 1,752 / 1,752; the suite and the no-`patra_init` test under `qemu-aarch64` (1.16.6): 2,075 / 2,075, 18 / 18; under `qemu-aarch64` (1.17.0, the 6.7.18 pin): the suite 2,224 / 2,224, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.1) 2,497 / 2,497, 24 / 24, 8/8 fuzz; (1.17.3, the 6.7.21 pin) 2,502 / 2,502, 24 / 24, 8/8 fuzz, 3/3 programs; (1.17.4, the 6.8.0 pin) 2,534 / 2,534, 24 / 24, 8/8 fuzz, 3/3 programs; there and on pi (1.17.5, the same pin) 2,739 / 2,739, 24 / 24, 9/9 fuzz, 3/3 programs; 1.17.6 the same under `qemu-aarch64` and `patra_reset` 41 / 41, both suites and the no-`patra_init` test on pi; 1.17.7 (the 6.8.2 pin), there and on pi: the five test files, `patra_slots` 8 / 8 the new one; fuzz and programs not re-run; 1.17.8 (the 6.8.5 pin), there and on pi: the five test files, the suite 2,787 / 2,787, and under `qemu-aarch64` 9/9 fuzz, 3/3 programs; 1.17.9 (the 6.8.6 pin) under `qemu-aarch64` only: the same | fdatasync | yes | yes | enforced |
+| Linux riscv64 | by hand (`cycc_riscv64`) | on rv, real hardware (1.17.7, the 6.8.2 pin): the suite 2,739 / 2,739, `patra_reset` 41 / 41, `patra_slots` 8 / 8, the no-`patra_init` test 24 / 24, raw-include 6 / 6; fuzz and programs not run; 1.17.8 (the 6.8.5 pin), there and under `qemu-riscv64`: the same five, the suite 2,787 / 2,787, and under `qemu-riscv64` 9/9 fuzz, 3/3 programs; 1.17.9 (the 6.8.6 pin) under `qemu-riscv64` only: the same | fdatasync | yes | yes | enforced |
 | macOS x86_64 / arm64 | by hand (`CYRIUS_MACHO=1` / `CYRIUS_MACHO_ARM=1` to `cycc` / `cycc_aarch64`) | on ach and ecb: the suite at 1.16.4 (cyrius 6.7.14 release tree), 1,566 / 1,567, one fixture row; every harness at 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,675 / 1,675, the no-`patra_init` test, raw-include, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.5 (the 6.8.0 pin): 2,417 / 2,417, 24 / 24, raw-include, 9/9 fuzz, 3/3 programs, on both; 1.17.6 the same, and `patra_reset` 41 / 41; 1.17.7 (the 6.8.2 pin): the five test files, `patra_slots` 8 / 8; 1.17.8 (the 6.8.5 pin): the same five, the suite 2,465 / 2,465 | fdatasync (BSD 187) | yes (BSD `flock`) | yes | enforced |
 | agnos x86_64 | CI (`--agnos`, the demo, 1.17.3) | **not run**; patra's agnos arms run in CI compiled for Linux (1.17.3) | fsync#115 of the one file, built by cyrius ≥ 6.7.22 on agnos ≥ 1.57.18; whole-filesystem sync before either | yes on agnos ≥ 1.57.7 (`flock`#59 waits); ⚠ **no** before | yes | bridged to `AO_NOFOLLOW` (cyrius 6.6.4) |
 | Windows (PE) | by hand (`--win`) | the suite on cass: 1.16.3 built by cyrius 6.7.12, 1,556 / 1,565; 1.16.4 built by the cyrius 6.7.14 release tree, 1,565 / 1,565; 1.16.5 (cyrius 6.7.15 lane tree): the suite 1,672 / 1,672, the no-`patra_init` test 18 / 18, raw-include 6 / 6, 8/8 fuzz, 3/3 programs, the benchmark; 1.17.3 (the 6.7.21 pin): 2,334 / 2,334, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.4 (the 6.8.0 pin) under wine only: 2,366 / 2,366, 24 / 24, 8/8 fuzz, 3/3 programs; 1.17.5 (the same pin), on cass and under wine: 2,408 / 2,408, 24 / 24, raw-include 6 / 6, 9/9 fuzz, 3/3 programs; 1.17.6 the same on cass, and `patra_reset` 402 / 402; 1.17.7 (the 6.8.2 pin) on cass: the five test files, `patra_slots` 136 / 136; 1.17.8 (the 6.8.5 pin) there: the same five, the suite 2,456 / 2,456 | `FlushFileBuffers` (cyrius 6.6.9) | ⛔ **no** before cyrius 6.7.12; from 6.7.12 `LockFileEx`, ⚠ but before 6.7.13 a waiting handle can write mid-transaction | ⛔ **never** before cyrius 6.7.12; yes from 6.7.12 | enforced (cyrius 6.6.9) |
