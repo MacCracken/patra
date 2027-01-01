@@ -6,7 +6,7 @@
 2. `cyrius deps` to resolve external deps into `lib/`.
 3. `cyrius build programs/demo.cyr build/demo` to compile the demo.
 4. `cyrius test tests/tcyr/patra.tcyr` to run unit tests.
-5. `cyrius fuzz fuzz/` to run fuzz harnesses.
+5. `cyrius fuzz fuzz/` to run fuzz harnesses. CI runs the tests and the harnesses a second time in cyrius's optimized build: put `CYRIUS_RELEASE=1` in front of either command.
 6. `cyrius bench tests/bcyr/patra.bcyr` to run benchmarks.
 
 See [`CLAUDE.md`](CLAUDE.md) for the full development loop, P(-1) hardening pass, and closeout-pass discipline.

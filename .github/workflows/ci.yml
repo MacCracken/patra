@@ -173,7 +173,9 @@ jobs:
           # The harness's scratch path helper (1.16.5): it needs nothing included.
           cp tests/scratch_path.cyr "$T/tests/"
           cp tests/tcyr/patra_raw_include.tcyr "$T/tests/tcyr/"
+          # Both builds (1.17.10): plain, and cyrius's optimized one.
           (cd "$T" && cyrius test tests/tcyr/patra_raw_include.tcyr)
+          (cd "$T" && CYRIUS_RELEASE=1 cyrius test tests/tcyr/patra_raw_include.tcyr)
 
       - name: agnos's flush arm (run on Linux) and the agnos cross-build
         # No runner executes an agnos binary, so _pt_fdatasync's agnos arm is run
@@ -192,7 +194,9 @@ jobs:
           cp tests/scratch_path.cyr "$T/tests/"
           cp tests/agnos_flush.cyr "$T/tests/agnos_flush.tcyr"
           (cd "$T" && cyrius test --timeout 300 tests/agnos_flush.tcyr)
+          (cd "$T" && CYRIUS_RELEASE=1 cyrius test --timeout 300 tests/agnos_flush.tcyr)
           cyrius build --agnos programs/demo.cyr build/demo_agnos
+          CYRIUS_RELEASE=1 cyrius build --agnos programs/demo.cyr build/demo_agnos_optimized
 
       - name: Assert test count matches the documented count
         # Every release has hand-copied this number into several files, and it
@@ -227,6 +231,42 @@ jobs:
           ./build/test_libro
           CYRIUS_DCE=1 cyrius build programs/test_vidya.cyr build/test_vidya
           ./build/test_vidya
+
+      - name: Tests, fuzz and integration in the optimized build (CYRIUS_RELEASE=1)
+        # 1.17.10. What a program built with `cyrius build --release` gets of
+        # patra: the compiler writes nearly every function a second time (x86_64).
+        # The sweeps that kill, refuse and tear a write are in the suite, fuzz_kill
+        # and fuzz_wal, so they run in both builds. First the demo is built both
+        # ways and has to come out as other bytes: a toolchain that does not know
+        # the switch (before cyrius 6.8.8) fails here and does not pass by testing
+        # the plain build twice. The suite has to report the plain run's count.
+        run: |
+          set -o pipefail
+          export CYRIUS_DCE=1
+          CYRIUS_RELEASE=0 cyrius build programs/demo.cyr build/demo_plain
+          export CYRIUS_RELEASE=1
+          cyrius build programs/demo.cyr build/demo_optimized
+          if cmp -s build/demo_plain build/demo_optimized; then
+            echo "FAIL: CYRIUS_RELEASE=1 builds the same demo as CYRIUS_RELEASE=0: nothing was optimized"
+            exit 1
+          fi
+          cyrius test --timeout 300 tests/tcyr/patra.tcyr 2>&1 | tee build/test_optimized.out
+          PLAIN=$(sed -n 's/^\([0-9][0-9]*\) passed, .*/\1/p' build/test.out | tail -1)
+          OPT=$(sed -n 's/^\([0-9][0-9]*\) passed, .*/\1/p' build/test_optimized.out | tail -1)
+          [ -n "$OPT" ] && [ "$PLAIN" = "$OPT" ] || { echo "FAIL: plain '$PLAIN' assertions, optimized '$OPT'"; exit 1; }
+          for t in patra_uninit patra_reset patra_slots; do
+            cyrius test --timeout 300 "tests/tcyr/$t.tcyr"
+          done
+          for f in fuzz/*.fcyr; do
+            name=$(basename "$f" .fcyr)
+            cyrius build "$f" "build/${name}_optimized"
+            timeout 10 "build/${name}_optimized" || { echo "FUZZ CRASH (optimized): $name"; exit 1; }
+            echo "  $name: ok"
+          done
+          for p in test_libro test_vidya; do
+            cyrius build "programs/$p.cyr" "build/${p}_optimized"
+            "./build/${p}_optimized"
+          done
 
       - name: dist/ is in sync
         # Regenerating must be a no-op. This also catches an under-declared
