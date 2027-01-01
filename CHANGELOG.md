@@ -5,6 +5,78 @@ All notable changes to Patra will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.10] - 2027-01-01 — cyrius 6.8.8
+
+The cyrius pin moves to 6.8.8, and patra does the same work in about 58 % of the instructions it took; in a program that is
+built with cyrius's new `--release`, in about 33 %. Nothing else changes for a program that uses patra: no call, answer, SQL
+or file format did, and no line of patra's code. `dist/patra.cyr` differs from 1.17.9's in its version line and in one
+comment.
+
+### Performance
+
+- **Every benchmark takes fewer instructions**, all of it cyrius's doing. Per operation, user space, x86_64 Linux: 1.17.9 by
+  cyrius 6.8.6, this release by 6.8.8, and this release in the optimized build. The host was shared, so the instructions are
+  the figure to compare; a time is the best of 30 runs. All 47 rows are in
+  [`BENCHMARKS.md`](docs/development/BENCHMARKS.md#the-table).
+
+  | Benchmark | instructions, 1.17.9 | 1.17.10 | optimized | time, 1.17.9 | 1.17.10 | optimized |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `parse_select` | 11,202 | 5,718 | 3,189 | 375 ns | 229 ns | 193 ns |
+  | `insert_1k` | 30,765 | 18,414 | 11,171 | 3.82 µs | 3.48 µs | 3.29 µs |
+  | `insert_1k_prepared` | 25,738 | 13,846 | 7,667 | 3.62 µs | 3.23 µs | 2.95 µs |
+  | `insert_2k_in_txn` | 25,408 | 15,172 | 9,247 | 11.4 µs | 11.1 µs | 10.9 µs |
+  | `select_point_10k` | 24,585 | 15,542 | 9,961 | 2.52 µs | 2.27 µs | 2.10 µs |
+  | `update_point_10k` | 24,778 | 15,814 | 10,025 | 2.91 µs | 2.64 µs | 2.49 µs |
+  | `select_1k` | 827,302 | 383,084 | 172,012 | 63.1 µs | 51.1 µs | 43.5 µs |
+  | `select_where_1k` | 1,025,972 | 509,112 | 239,939 | 74.6 µs | 59.3 µs | 50.0 µs |
+  | `order_by_200` | 213,107 | 127,469 | 76,045 | 9.02 µs | 5.58 µs | 4.23 µs |
+  | `read_scan_4t_par` | 422,799 | 196,985 | 89,474 | 9.81 µs | 6.49 µs | 5.74 µs |
+  | `read_scan_4t_cached` | 782,635 | 345,700 | 145,138 | 21.0 µs | 8.53 µs | 6.05 µs |
+  | `listing_10k_limit51_scope_idx` | 98,972,145 | 48,625,565 | 25,083,631 | 4.41 ms | 2.82 ms | 2.23 ms |
+  | `listing_10k_limit51_named_idx` | 422,676 | 251,811 | 148,962 | 35.0 µs | 29.7 µs | 26.9 µs |
+  | `jsonl_read_1k` | 498,316 | 315,979 | 150,699 | 15.1 µs | 11.3 µs | 5.77 µs |
+  | `bytes_read_2kb` | 5,231 | 2,201 | 844 | 150 ns | 73 ns | 37 ns |
+  | `btree_search_1k` | 2,218 | 1,635 | 1,172 | 398 ns | 385 ns | 355 ns |
+
+  Over all 47 a plain build takes 42 to 74 % of 1.17.9's instructions, an optimized one 16 to 53 %. An `INSERT` spends most
+  of its time in the kernel, so its time moves less than a scan's.
+
+### Added
+
+- **How to get patra optimized** (README): it is your program's own switch. `cyrius build --release` optimizes patra
+  together with the program, on x86_64 Linux, Intel macOS and agnos; other targets get the plain build.
+- **CI runs the tests in both builds.** A new step runs the suite, three more test files, the nine fuzz harnesses, libro and
+  vidya with `CYRIUS_RELEASE=1`, and the steps for the bundle alone and the agnos arms do so themselves. The sweeps that
+  kill a process at each page write, refuse a write or tear a WAL are in those files. The new step fails with a toolchain
+  that does not know the switch.
+
+### Changed
+
+- cyrius pin 6.8.6 → **6.8.8**. `cyrius.lock` holds the same 36 files, and twelve of them changed; the folded sakshi is 2.7.4
+  (was 2.7.3). Nothing that 6.8.7 and 6.8.8 refuse is in patra's source, tests and harnesses. Eight of its functions end
+  without a `return` and give 0 since 6.8.7; nothing in patra reads what they give.
+- The demo is 158,160 B without its dead code and 282,816 B with it (was 186,832 and 327,872), and 117,200 B and 196,800 B
+  in the optimized build.
+- `_pt_zero` and `_pt_copy`, patra's own way to clear and copy a page, were measured against the stdlib's again and stay: 4 KB
+  cleared in 2,471 instructions to `memset`'s 5,684, copied in 4,009 to `memcpy`'s 6,709.
+
+Gates, all on 6.8.8, plain and optimized: 2,787 / 2,787 · `patra_slots` 8 / 8 · `patra_reset` 41 / 41 · `patra_uninit`
+24 / 24 · raw-include 6 / 6 · the agnos arms 16 / 16 · 9 / 9 fuzz · libro 15 / 15 · vidya 19 / 19; fmt + lint 0-warn. Beyond
+them, by hand:
+
+- **A killed writer, across the builds.** A process that moves amounts between 200 accounts in transactions was killed with
+  `SIGKILL` at a random moment and the file opened by another process, 60 times for each pair of plain and optimized. After
+  each of the 240 kills the sum was right, the log held whole transactions, and both indexes found every row.
+- **The same answers.** `fuzz_kill` with 119 other seeds in each of its four modes, 23,800 steps, reads the same rows after
+  each step in both builds.
+- **The same file.** A database of 3.4 MB written by 1.17.9, by this release and by its optimized build is the same bytes
+  but for the eight of its random id.
+
+The five test files, the fuzz harnesses, libro, vidya and the demo also ran under `qemu-aarch64` and `qemu-riscv64`, with the
+same counts. The test files build for Windows and both macOS targets, and the demo for those and agnos, without a warning, and
+with `CYRIUS_RELEASE=1` too. Nothing was run on other hardware for this release, and an optimized build has run on x86_64
+Linux only.
+
 ## [1.17.9] - 2026-12-29 — cyrius 6.8.6
 
 The cyrius pin moves to 6.8.6. Nothing changes for a program that uses patra: no source line, call, SQL or file format did,

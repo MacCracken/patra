@@ -127,6 +127,12 @@ it. (Since 1.17.5. From 1.17.1 to 1.17.4 the next `INSERT` or `UPDATE` could cos
 index a row; `CREATE INDEX ON t (col)`, or an `ALTER TABLE` that adds or drops a
 column, builds one again.)
 
+**The optimized build (1.17.10).** patra is source that your program compiles, so the switch is your program's own:
+`cyrius build --release` (or `CYRIUS_RELEASE=1`, or `release = true` under `[build]`; cyrius 6.8.8 or newer) optimizes
+patra together with the rest of the program, on x86_64 Linux, Intel macOS and agnos, and gives the plain build on every
+other target. On Linux patra then does the same work in 38 to 72 % of the plain build's instructions
+([each benchmark in both builds](docs/development/BENCHMARKS.md#the-table)).
+
 ### Dependencies
 
 **Patra has no external dependencies.** As of **v1.13.0** `cyrius.cyml` carries
@@ -139,7 +145,7 @@ from the version-pinned snapshot.
 ```toml
 [deps.patra]
 git = "https://github.com/MacCracken/patra.git"
-tag = "1.17.9"
+tag = "1.17.10"
 ```
 
 > ⚠ **If you are carrying a `[deps.sakshi]` block "required alongside patra",
